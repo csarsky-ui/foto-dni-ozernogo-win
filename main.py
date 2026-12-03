@@ -57,6 +57,7 @@ def run_cli(argv: list[str]) -> int:
     parser.add_argument("--portrait", type=Path, default=None, help="Output 2x portrait closeup JPEG path")
     parser.add_argument("--log", type=Path, default=None, help="Optional log/crash output path")
     parser.add_argument("--bw", action="store_true")
+    parser.add_argument("--studio-pro", action="store_true")
     parser.add_argument("--corner", default="none", choices=[c.value for c in CornerStyle])
     parser.add_argument("--logo", default="auto", choices=[l.value for l in LogoStyle])
     args = parser.parse_args(argv)
@@ -65,6 +66,7 @@ def run_cli(argv: list[str]) -> int:
     settings.preset = PhotoFormatPreset(args.preset)
     settings.gap_mm = settings.preset.default_gap_mm
     settings.color_mode = ColorMode.BW if args.bw else ColorMode.COLOR
+    settings.studio_retouch_pro = bool(args.studio_pro)
     settings.corner_style = CornerStyle(args.corner)
     settings.logo_style = LogoStyle(args.logo)
 

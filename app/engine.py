@@ -221,11 +221,10 @@ class PhotoEngine:
                     fbdd_noise_reduction=rawpy.FBDDNoiseReductionMode.Off,
                     highlight_mode=rawpy.HighlightMode.Blend,
                 )
-            # Downscale huge 18-45MP RAW BEFORE float32 tone curve (4x less RAM & much faster on office CPUs,
-            # while 2800px is still >2x higher than any 300 DPI ID tile!)
+            # Downscale ultra-high-res (>4200px) RAW BEFORE float32 tone curve while keeping full native lens sharpness on portraits
             rh, rw = rgb16.shape[:2]
-            if max(rw, rh) > 2800:
-                sc = 2800.0 / max(rw, rh)
+            if max(rw, rh) > 4200:
+                sc = 4200.0 / max(rw, rh)
                 rgb16 = cv2.resize(rgb16, (int(round(rw * sc)), int(round(rh * sc))), interpolation=cv2.INTER_AREA)
 
             # Studio portrait tone curve matching Apple CIRAWFilter baseline (gentle shadow bias + highlight rolloff)
@@ -240,8 +239,8 @@ class PhotoEngine:
             pil = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
             img_rgb = np.array(pil, dtype=np.uint8)
             rh, rw = img_rgb.shape[:2]
-            if max(rw, rh) > 2800:
-                sc = 2800.0 / max(rw, rh)
+            if max(rw, rh) > 4200:
+                sc = 4200.0 / max(rw, rh)
                 img_rgb = cv2.resize(img_rgb, (int(round(rw * sc)), int(round(rh * sc))), interpolation=cv2.INTER_AREA)
 
         H, W = img_rgb.shape[:2]
@@ -537,24 +536,27 @@ class PhotoEngine:
             lin = np.where(lin > 0.88, 0.88 + (lin - 0.88) / (1.0 + (lin - 0.88) * 1.8), lin)
             crop_rgb = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
 
-        # Shadow lift & gentle highlight control
+        # Shadow lift & gentle highlight control (in Studio Pro keep deep clothing blacks rich)
         lum = 0.299 * crop_rgb[:, :, 0] + 0.587 * crop_rgb[:, :, 1] + 0.114 * crop_rgb[:, :, 2]
-        if settings.shadow_lift > 0.005:
-            sh_w = np.power(np.clip(1.0 - lum, 0.0, 1.0), 2.0) * settings.shadow_lift * 0.42
+        sh_eff = settings.shadow_lift * (0.65 if settings.studio_retouch_pro else 1.0)
+        if sh_eff > 0.005:
+            sh_w = np.power(np.clip(1.0 - lum, 0.0, 1.0), 2.0) * sh_eff * 0.42
             crop_rgb = crop_rgb + sh_w[..., None] * (1.0 - crop_rgb)
         if settings.de_shine > 0.01:
             hl_compress = np.power(np.clip((lum - 0.72) / 0.28, 0.0, 1.0), 2.0) * settings.de_shine * 0.06
             crop_rgb = np.clip(crop_rgb - hl_compress[..., None], 0.0, 1.0)
 
-        # Contrast & subtle saturation polish
-        crop_rgb = np.clip((crop_rgb - 0.5) * settings.contrast + 0.5 + 0.012, 0.0, 1.0)
+        # Contrast & subtle saturation polish (no black-point fog in Studio Pro)
+        bright_bias = 0.0 if settings.studio_retouch_pro else 0.012
+        crop_rgb = np.clip((crop_rgb - 0.5) * settings.contrast + 0.5 + bright_bias, 0.0, 1.0)
         work_u8 = np.clip(crop_rgb * 255.0, 0, 255).astype(np.uint8)
 
         # Designer Studio Portrait Retouching (Vectorized NumPy — fast & razor-accurate!)
         red_eye_px = 0
         pimples_fixed = 0
         if m.detected_face and (
-            settings.de_shine > 0.01
+            settings.studio_retouch_pro
+            or settings.de_shine > 0.01
             or settings.red_eye_fix
             or settings.pimple_fix
             or settings.skin_tone_polish > 0.01
@@ -587,6 +589,9 @@ class PhotoEngine:
             ).astype(np.uint8)
         else:
             mask_u8 = np.full((tile.height, tile.width), 255, dtype=np.uint8)
+
+        if settings.studio_retouch_pro:
+            unmasked_rgb = self._apply_studio_print_micro_sharpen(unmasked_rgb, mask_u8)
 
         alpha = mask_u8.astype(np.float32)[..., None] / 255.0
         comp_rgb = np.clip(unmasked_rgb.astype(np.float32) * alpha + 255.0 * (1.0 - alpha), 0, 255).astype(np.uint8)
@@ -772,15 +777,18 @@ class PhotoEngine:
         # 1b. Surgical Automatic Pimple Removal (strictly inside ear-safe cheek polygon & hair-eroded skin!)
         pimples_fixed = 0
         if settings.pimple_fix:
+            m_gx = mouth_rx * (1.02 if settings.studio_retouch_pro else 1.10)
+            m_gy = mouth_ry * (1.04 if settings.studio_retouch_pro else 1.18)
+            fry_p = face_ry * (1.06 if settings.studio_retouch_pro else 1.00)
             p_valid = (
-                ((((xx - face_cx) / pimple_cheek_rx) ** 2 + ((yy - face_cy) / (face_ry * 1.00)) ** 2) < 1.0)
+                ((((xx - face_cx) / pimple_cheek_rx) ** 2 + ((yy - face_cy) / fry_p) ** 2) < 1.0)
                 & (roi_fg > 0.82)
             )
             for eye in [p for p in (le_pt, re_pt) if p is not None]:
                 ex, ey = eye
                 p_valid &= (((xx - ex) / (eye_r * 1.42)) ** 2 + ((yy - ey) / (eye_r * 1.10)) ** 2) > 1.0
                 p_valid &= (((xx - ex) / (eye_r * 1.65)) ** 2 + ((yy - (ey - eye_r * 0.95)) / (eye_r * 0.68)) ** 2) > 1.0
-            p_valid &= (((xx - mouth_cx) / (mouth_rx * 1.10)) ** 2 + ((yy - mouth_cy) / (mouth_ry * 1.18)) ** 2) > 1.0
+            p_valid &= (((xx - mouth_cx) / m_gx) ** 2 + ((yy - mouth_cy) / m_gy) ** 2) > 1.0
             if metrics.nose_rect:
                 nx, ny, nw, nh = metrics.nose_rect
                 nr_x0 = (nx - crop_left) * sx - nw * sx * 0.35
@@ -847,7 +855,8 @@ class PhotoEngine:
         sm_roi = cv2.blur(roi, (sm_k, sm_k))
 
         # (A) Gentle edge-preserving skin micro-blemish softening
-        if settings.skin_retouch > 0.01:
+        # In Studio Pro mode, true Frequency Separation below handles blemishes WITHOUT blurring pores!
+        if (not settings.studio_retouch_pro) and settings.skin_retouch > 0.01:
             diff = np.mean(np.abs(roi - sm_roi), axis=-1)
             edge_preserve = np.exp(-(diff * diff) / 380.0)
             sm_lum = 0.299 * sm_roi[:, :, 0] + 0.587 * sm_roi[:, :, 1] + 0.114 * sm_roi[:, :, 2]
@@ -856,21 +865,33 @@ class PhotoEngine:
             roi = roi * (1.0 - blend) + sm_roi * blend
 
         # (B) Flash glare / de-shine on nose, forehead & cheeks -> local matte skin tone
-        if settings.de_shine > 0.01:
+        eff_deshine = max(float(settings.de_shine), 0.85) if settings.studio_retouch_pro else float(settings.de_shine)
+        if eff_deshine > 0.01:
             cur_lum = 0.299 * roi[:, :, 0] + 0.587 * roi[:, :, 1] + 0.114 * roi[:, :, 2]
             loc_lum = 0.299 * med_roi[:, :, 0] + 0.587 * med_roi[:, :, 1] + 0.114 * med_roi[:, :, 2]
             n_dist = ((xx - nose_cx) / nose_rx) ** 2 + ((yy - nose_cy) / nose_ry) ** 2
             nose_boost = np.where(n_dist < 1.0, 1.35, 1.0)
+            if settings.studio_retouch_pro:
+                fhd_y = face_cy - face_ry * 0.42
+                fhd_mask = (np.abs(xx - face_cx) < safe_cheek_rx * 0.55) & (yy < fhd_y + face_ry * 0.28) & (yy > face_top_y)
+                zone_boost = np.maximum(nose_boost, np.where(fhd_mask, 1.25, 1.0))
+                high_peak = smoothstep(176.0, 218.0, cur_lum)
+                local_peak = smoothstep(2.0, 18.0, cur_lum - loc_lum)
+                shine_mask = np.maximum(high_peak * 0.82, local_peak * smoothstep(162.0, 202.0, cur_lum))
+                shine_blend = np.minimum(0.82, w * eff_deshine * 0.78 * shine_mask * zone_boost)[..., None]
+                target_lum = np.minimum(cur_lum, np.maximum(loc_lum * 0.975, avg_lum * 1.03))
+                w_avg, w_med = 0.58, 0.42
+            else:
+                high_peak = smoothstep(190.0, 232.0, cur_lum)
+                local_peak = smoothstep(2.5, 22.0, cur_lum - loc_lum)
+                shine_mask = np.maximum(high_peak * 0.72, local_peak * smoothstep(172.0, 212.0, cur_lum))
+                shine_blend = np.minimum(0.70, w * eff_deshine * 0.68 * shine_mask * nose_boost)[..., None]
+                target_lum = np.minimum(cur_lum, np.maximum(loc_lum * 0.985, avg_lum * 1.08))
+                w_avg, w_med = 0.55, 0.45
 
-            high_peak = smoothstep(190.0, 232.0, cur_lum)
-            local_peak = smoothstep(2.5, 22.0, cur_lum - loc_lum)
-            shine_mask = np.maximum(high_peak * 0.72, local_peak * smoothstep(172.0, 212.0, cur_lum))
-            shine_blend = np.minimum(0.70, w * float(settings.de_shine) * 0.68 * shine_mask * nose_boost)[..., None]
-
-            target_lum = np.minimum(cur_lum, np.maximum(loc_lum * 0.985, avg_lum * 1.08))
             scale = (target_lum / avg_lum)[..., None]
             avg_vec = np.array([avg_r, avg_g, avg_b], dtype=np.float32)[None, None, :]
-            matte = np.clip(avg_vec * scale * 0.55 + med_roi * 0.45, 0.0, 255.0)
+            matte = np.clip(avg_vec * scale * w_avg + med_roi * w_med, 0.0, 255.0)
             roi = roi * (1.0 - shine_blend) + matte * shine_blend
 
         # (C) Subtle skin-tone harmonization (color-mode polish, zero blur!)
@@ -885,7 +906,368 @@ class PhotoEngine:
             roi = roi * (1.0 - t_blend) + ideal * t_blend
 
         out[roi_y0:roi_y1, roi_x0:roi_x1] = np.clip(np.rint(roi), 0, 255).astype(np.uint8)
+
+        # Studio Retouch Pro finishing (1-to-1 parity with macOS Studio Retouch Pro):
+        # 1) Adaptive Clean WB & Studio Midtone Lift (runs AFTER de-shine & pimples so forehead glare never clips!)
+        # 2) Under-Eye Dodge & Burn + Studio Frequency Separation (face & neck) + Eye Polish + Natural Portrait Sharpen!
+        if settings.studio_retouch_pro:
+            out = self._apply_studio_pro_pre_tone(
+                rgb=out,
+                fg_mask=fg_mask,
+                face_cx=face_cx,
+                face_cy=face_cy,
+                face_rx=safe_cheek_rx,
+                face_ry=face_ry,
+                mouth_cx=mouth_cx,
+                mouth_cy=mouth_cy,
+                mouth_rx=mouth_rx,
+                mouth_ry=mouth_ry,
+            )
+            nose_rel = None
+            if metrics.nose_rect:
+                nx, ny, nw, nh = metrics.nose_rect
+                nose_rel = ((nx - crop_left) * sx, (ny - crop_top) * sy, nw * sx, nh * sy)
+            pro_face_top_y = (metrics.hair_top_y + (metrics.eye_line_y - metrics.hair_top_y) * 0.18 - crop_top) * sy
+            out = self._apply_studio_pro_finish(
+                rgb=out,
+                fg_mask=fg_mask,
+                face_cx=face_cx,
+                face_cy=face_cy,
+                face_top_y=pro_face_top_y,
+                face_bot_y=face_bot_y,
+                safe_cheek_rx=safe_cheek_rx,
+                face_ry=face_ry,
+                le_pt=le_pt,
+                re_pt=re_pt,
+                eye_r=eye_r,
+                mouth_cx=mouth_cx,
+                mouth_cy=mouth_cy,
+                mouth_rx=mouth_rx,
+                mouth_ry=mouth_ry,
+                nose_rect=nose_rel,
+            )
+
         return out, red_eye_fixed, pimples_fixed
+
+    @staticmethod
+    def _smoothstep(e0: float, e1: float, val: np.ndarray) -> np.ndarray:
+        t = np.clip((val - e0) / (e1 - e0), 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
+    @classmethod
+    def _apply_studio_pro_pre_tone(
+        cls,
+        rgb: np.ndarray,
+        fg_mask: np.ndarray,
+        face_cx: float,
+        face_cy: float,
+        face_rx: float,
+        face_ry: float,
+        mouth_cx: float,
+        mouth_cy: float,
+        mouth_rx: float,
+        mouth_ry: float,
+    ) -> np.ndarray:
+        h, w = rgb.shape[:2]
+        f = rgb.astype(np.float32)
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+        skin_sel = (
+            (fg_mask > 0.82)
+            & (((xx - face_cx) / face_rx) ** 2 + ((yy - face_cy) / face_ry) ** 2 <= 0.70)
+            & (f[:, :, 0] > 95.0) & (f[:, :, 1] > 65.0) & (f[:, :, 2] > 45.0)
+            & (f[:, :, 0] > f[:, :, 1]) & (f[:, :, 1] > f[:, :, 2])
+            & ((f[:, :, 0] - f[:, :, 2]) > 14.0) & ((f[:, :, 0] - f[:, :, 2]) < 120.0)
+        )
+        if int(skin_sel.sum()) < 40:
+            return rgb
+
+        med_r = float(np.median(f[:, :, 0][skin_sel]))
+        med_g = float(np.median(f[:, :, 1][skin_sel]))
+        med_b = float(np.median(f[:, :, 2][skin_sel]))
+        excess_yellow = max(0.0, (med_g - med_b) - 16.5)
+
+        b_gain = 1.0 + min(0.24, excess_yellow / 68.0)
+        g_gain = 1.0 + min(0.075, excess_yellow / 210.0)
+        r_gain = 1.0 - min(0.025, excess_yellow / 650.0)
+
+        post_r = min(255.0, med_r * r_gain)
+        post_g = min(255.0, med_g * g_gain)
+        post_b = min(255.0, med_b * b_gain)
+        post_lum = 0.299 * post_r + 0.587 * post_g + 0.114 * post_b
+        post_rg = post_r - post_g
+
+        lift_needed = max(0.0, min(30.0, 196.0 - post_lum)) if post_lum > 92.0 else 0.0
+        lift_norm = lift_needed / 255.0
+        skin_cool_amt = min(0.16, max(0.0, post_rg - 45.0) / 88.0)
+
+        # Smooth studio tone curve LUT
+        y_grid = np.arange(256, dtype=np.float32) / 255.0
+        w_mid = cls._smoothstep(0.14, 0.38, y_grid) * (1.0 - cls._smoothstep(0.72, 0.93, y_grid))
+        y_new = y_grid + lift_norm * 1.15 * w_mid
+        over = np.maximum(0.0, y_new - 0.87)
+        y_new = np.where(y_new > 0.87, 0.87 + over / (1.0 + over * 2.8), y_new)
+        lum_lut = np.clip(y_new, 0.0, 1.0) * 255.0
+
+        fg_active = fg_mask > 0.015
+        r = f[:, :, 0] * r_gain
+        g = f[:, :, 1] * g_gain
+        b = f[:, :, 2] * b_gain
+
+        lum = np.maximum(0.5, 0.299 * r + 0.587 * g + 0.114 * b)
+        lum_idx = np.clip(np.rint(lum), 0, 255).astype(np.int32)
+        target_lum = lum_lut[lum_idx]
+        ratio = target_lum / lum
+        r *= ratio
+        g *= ratio
+        b *= ratio
+
+        if skin_cool_amt > 0.005:
+            lip_dist = ((xx - mouth_cx) / (mouth_rx * 1.08)) ** 2 + ((yy - mouth_cy) / (mouth_ry * 1.15)) ** 2
+            lip_protect = cls._smoothstep(0.55, 1.0, lip_dist)
+            skin_bright = (r > g) & (g > b) & (target_lum > 125.0) & ((r - b) > 16.0)
+            k = np.where(skin_bright, skin_cool_amt * lip_protect * cls._smoothstep(125.0, 185.0, target_lum), 0.0)
+            n_lum = 0.299 * r + 0.587 * g + 0.114 * b
+            r = r * (1.0 - k * 0.55) + n_lum * (k * 0.55)
+            g = g * (1.0 - k * 0.15) + n_lum * (k * 0.15)
+            b = b * (1.0 - k * 0.50) + (n_lum * 0.96) * (k * 0.50)
+
+        # Gentle per-channel highlight shoulder >242
+        over_r = np.maximum(0.0, r - 242.0)
+        r = np.where(r > 242.0, 242.0 + over_r / (1.0 + over_r / 14.0), r)
+        over_g = np.maximum(0.0, g - 244.0)
+        g = np.where(g > 244.0, 244.0 + over_g / (1.0 + over_g / 12.0), g)
+        over_b = np.maximum(0.0, b - 244.0)
+        b = np.where(b > 244.0, 244.0 + over_b / (1.0 + over_b / 12.0), b)
+
+        res = np.stack([r, g, b], axis=-1)
+        out_f = np.where(fg_active[..., None], res, f)
+        return np.clip(np.rint(out_f), 0, 255).astype(np.uint8)
+
+    @classmethod
+    def _apply_studio_pro_finish(
+        cls,
+        rgb: np.ndarray,
+        fg_mask: np.ndarray,
+        face_cx: float,
+        face_cy: float,
+        face_top_y: float,
+        face_bot_y: float,
+        safe_cheek_rx: float,
+        face_ry: float,
+        le_pt: Optional[Tuple[float, float]],
+        re_pt: Optional[Tuple[float, float]],
+        eye_r: float,
+        mouth_cx: float,
+        mouth_cy: float,
+        mouth_rx: float,
+        mouth_ry: float,
+        nose_rect: Optional[Tuple[float, float, float, float]],
+    ) -> np.ndarray:
+        h, w = rgb.shape[:2]
+        img = rgb.astype(np.float32).copy()
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+        eyes_list: List[Tuple[Tuple[float, float], bool]] = []
+        if le_pt is not None:
+            eyes_list.append((le_pt, True))
+        if re_pt is not None:
+            eyes_list.append((re_pt, False))
+
+        # --- (A) Under-Eye Dark Circle Dodge & Burn (frequency-preserving, lashes 100% protected!) ---
+        if eyes_list:
+            ue_k = max(3, int(round(eye_r * 0.34))) * 2 + 1
+            l_all = 0.299 * img[:, :, 0] + 0.587 * img[:, :, 1] + 0.114 * img[:, :, 2]
+            l_blur = cv2.blur(l_all, (ue_k, ue_k))
+            for (ex, ey), is_left in eyes_list:
+                cx0, cx1 = max(0, int(ex - eye_r * 0.85)), min(w, int(ex + eye_r * 0.85) + 1)
+                cy0, cy1 = max(0, int(ey + eye_r * 1.18)), min(h, int(ey + eye_r * 1.85) + 1)
+                if cx1 <= cx0 or cy1 <= cy0:
+                    continue
+                cp = img[cy0:cy1, cx0:cx1]
+                cl = 0.299 * cp[:, :, 0] + 0.587 * cp[:, :, 1] + 0.114 * cp[:, :, 2]
+                cm = (fg_mask[cy0:cy1, cx0:cx1] > 0.86) & (cl > 105.0) & (cp[:, :, 0] > cp[:, :, 1]) & (cp[:, :, 1] >= cp[:, :, 2] - 3.0)
+                if int(cm.sum()) < 20:
+                    continue
+                ref_r = float(np.median(cp[:, :, 0][cm]))
+                ref_g = float(np.median(cp[:, :, 1][cm]))
+                ref_b = float(np.median(cp[:, :, 2][cm]))
+                ref_lum = max(1.0, 0.299 * ref_r + 0.587 * ref_g + 0.114 * ref_b)
+
+                ucx = ex + (eye_r * 0.05 if is_left else -eye_r * 0.05)
+                ucy = ey + eye_r * 0.72
+                urx = eye_r * 1.15
+                ury = eye_r * 0.48
+                bx0, bx1 = max(0, int(ucx - urx - 2)), min(w, int(ucx + urx + 3))
+                by0, by1 = max(0, int(ey + eye_r * 0.22)), min(h, int(ucy + ury + 3))
+                if bx1 <= bx0 or by1 <= by0:
+                    continue
+                sxx = xx[by0:by1, bx0:bx1]
+                syy = yy[by0:by1, bx0:bx1]
+                u_dist = ((sxx - ucx) / urx) ** 2 + ((syy - ucy) / ury) ** 2
+                w_ue = cls._smoothstep(1.0, 0.25, u_dist) * (fg_mask[by0:by1, bx0:bx1] > 0.86).astype(np.float32)
+                e_dist = ((sxx - ex) / (eye_r * 1.05)) ** 2 + ((syy - ey) / (eye_r * 0.56)) ** 2
+                w_ue *= cls._smoothstep(0.55, 1.0, e_dist)
+
+                patch = img[by0:by1, bx0:bx1]
+                cur_l = 0.299 * patch[:, :, 0] + 0.587 * patch[:, :, 1] + 0.114 * patch[:, :, 2]
+                skin_ok = (cur_l >= 88.0) & (patch[:, :, 0] >= patch[:, :, 1] - 4.0)
+                w_eff = np.where(skin_ok, w_ue * cls._smoothstep(88.0, 128.0, cur_l), 0.0)
+
+                deficit = np.maximum(0.0, ref_lum * 0.955 - l_blur[by0:by1, bx0:bx1])
+                lift = np.minimum(22.0, deficit * 0.50) * w_eff
+                new_l = np.minimum(232.0, cur_l + lift)
+                l_sc = (new_l / np.maximum(1.0, cur_l))[..., None]
+                lifted = patch * l_sc
+
+                ref_vec = np.array([ref_r, ref_g, ref_b], dtype=np.float32)[None, None, :]
+                ideal = ref_vec * (new_l / ref_lum)[..., None]
+                c_mix = (0.42 * w_eff)[..., None]
+                img[by0:by1, bx0:bx1] = np.clip(lifted * (1.0 - c_mix) + ideal * c_mix, 0.0, 255.0)
+
+        # --- (B) Studio Frequency Separation (Face + Chin + Around Lips + Neck) ---
+        fs_k = max(5, int(round(safe_cheek_rx * 0.055))) * 2 + 1
+        br_k = max(12, int(round(safe_cheek_rx * 0.15))) * 2 + 1
+        low = cv2.blur(cv2.blur(img, (fs_k, fs_k)), (fs_k, fs_k))
+        broad = cv2.blur(cv2.blur(img, (br_k, br_k)), (br_k, br_k))
+
+        fs_face_cy = (face_top_y + face_bot_y) * 0.50
+        fs_face_ry = max(face_ry, (face_bot_y - face_top_y) * 0.55)
+        f_dist = ((xx - face_cx) / safe_cheek_rx) ** 2 + ((yy - fs_face_cy) / (fs_face_ry * 1.04)) ** 2
+        region_w = cls._smoothstep(1.0, 0.58, f_dist)
+
+        # Neck trapezoid below chin
+        neck_half_w = safe_cheek_rx * 0.78
+        ndx = np.abs(xx - face_cx) / neck_half_w
+        nw = (
+            cls._smoothstep(1.0, 0.68, ndx)
+            * cls._smoothstep(face_bot_y - safe_cheek_rx * 0.10, face_bot_y + safe_cheek_rx * 0.12, yy)
+        )
+        region_w = np.maximum(region_w, nw * 0.88) * (fg_mask > 0.82).astype(np.float32)
+
+        for (ex, ey), _ in eyes_list:
+            region_w *= cls._smoothstep(0.55, 1.0, ((xx - ex) / (eye_r * 1.24)) ** 2 + ((yy - ey) / (eye_r * 0.86)) ** 2)
+            region_w *= cls._smoothstep(0.45, 1.0, ((xx - ex) / (eye_r * 1.50)) ** 2 + ((yy - (ey - eye_r * 0.92)) / (eye_r * 0.52)) ** 2)
+
+        region_w *= cls._smoothstep(0.65, 1.0, ((xx - mouth_cx) / (mouth_rx * 0.98)) ** 2 + ((yy - mouth_cy) / (mouth_ry * 0.98)) ** 2)
+        if nose_rect is not None:
+            nx, ny, nw_n, nh_n = nose_rect
+            n_guard = (xx >= nx - nw_n * 0.25) & (xx <= nx + nw_n * 1.25) & (yy >= ny + nh_n * 0.58) & (yy <= ny + nh_n * 1.16)
+            region_w = np.where(n_guard, region_w * 0.20, region_w)
+
+        r0, g0, b0 = img[:, :, 0], img[:, :, 1], img[:, :, 2]
+        lum0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0
+        s_ok = (lum0 >= 92.0) & (r0 >= g0 - 4.0) & (g0 >= b0 - 6.0) & ((r0 - b0) >= 8.0) & ((r0 - b0) <= 125.0)
+        s_gate = np.where(s_ok, cls._smoothstep(92.0, 132.0, lum0) * cls._smoothstep(8.0, 20.0, r0 - b0), 0.0)
+        edge_diff = np.mean(np.abs(img - low), axis=-1)
+        skin_mask = region_w * s_gate * np.exp(-(edge_diff * edge_diff) / 680.0)
+
+        lb_diff = np.mean(np.abs(low - broad), axis=-1)
+        w_fs = skin_mask * np.exp(-(lb_diff * lb_diff) / 1400.0)
+
+        low_lum = np.maximum(1.0, 0.299 * low[:, :, 0] + 0.587 * low[:, :, 1] + 0.114 * low[:, :, 2])
+        broad_lum = np.maximum(1.0, 0.299 * broad[:, :, 0] + 0.587 * broad[:, :, 1] + 0.114 * broad[:, :, 2])
+        d_lum = broad_lum - low_lum
+        red_excess = np.maximum(0.0, (low[:, :, 0] - low[:, :, 1]) - (broad[:, :, 0] - broad[:, :, 1]) * (low_lum / broad_lum))
+
+        # Protect dark brown moles
+        is_mole = (d_lum > 20.0) & (red_excess < 7.0)
+        w_fs = np.where(is_mole, 0.0, w_fs)
+
+        red_boost = np.minimum(1.0, red_excess / 10.0)
+        dark_boost = np.minimum(1.0, np.maximum(0.0, d_lum - 2.0) / 16.0)
+        chroma_mix = np.minimum(0.84, w_fs * (0.50 + 0.34 * red_boost))[..., None]
+        lum_mix = np.minimum(0.56, w_fs * (0.28 + 0.26 * np.maximum(red_boost, dark_boost)))
+        target_low_lum = np.where(d_lum > 0.0, low_lum + d_lum * lum_mix, low_lum + d_lum * (w_fs * 0.25))
+
+        ideal_low = np.clip(broad * (target_low_lum / broad_lum)[..., None], 0.0, 255.0)
+        base_low = low * (target_low_lum / low_lum)[..., None]
+        new_low = base_low * (1.0 - chroma_mix) + ideal_low * chroma_mix
+
+        high = img - low
+        h_red = high[:, :, 0] - high[:, :, 1]
+        h_lum = 0.299 * high[:, :, 0] + 0.587 * high[:, :, 1] + 0.114 * high[:, :, 2]
+        pore_keep = np.where((h_red > 4.5) & (h_lum < -2.0), 0.45, 0.86)[..., None]
+        fs_out = np.clip(new_low + high * pore_keep, 0.0, 255.0)
+        img = np.where((w_fs >= 0.01)[..., None], fs_out, img)
+
+        # --- (C) Eye Pop & Sclera Polish ---
+        for (ex, ey), _ in eyes_list:
+            ex0, ex1 = max(0, int(ex - eye_r * 0.96)), min(w, int(ex + eye_r * 0.96) + 1)
+            ey0, ey1 = max(0, int(ey - eye_r * 0.48)), min(h, int(ey + eye_r * 0.48) + 1)
+            if ex1 <= ex0 or ey1 <= ey0:
+                continue
+            sxx = xx[ey0:ey1, ex0:ex1]
+            syy = yy[ey0:ey1, ex0:ex1]
+            e_ell = ((sxx - ex) / (eye_r * 0.94)) ** 2 + ((syy - ey) / (eye_r * 0.44)) ** 2
+            w_eye = cls._smoothstep(1.0, 0.45, e_ell)
+            d = np.hypot(sxx - ex, syy - ey)
+
+            ep = img[ey0:ey1, ex0:ex1].copy()
+            er, eg, eb = ep[:, :, 0], ep[:, :, 1], ep[:, :, 2]
+            elum = 0.299 * er + 0.587 * eg + 0.114 * eb
+
+            # Sclera
+            scl_m = (d > eye_r * 0.34) & (elum > 105.0) & ((er - eb) < 42.0) & (e_ell < 1.0)
+            wh_w = np.where(scl_m, w_eye * cls._smoothstep(105.0, 150.0, elum) * cls._smoothstep(42.0, 18.0, er - eb), 0.0)
+            bright = np.minimum(242.0, elum * (1.0 + 0.08 * wh_w))
+            sc_l = bright / np.maximum(1.0, elum)
+            sr = er * sc_l
+            sg = eg * sc_l
+            sb = eb * sc_l
+            cmix = 0.34 * wh_w
+            sr = sr * (1.0 - cmix) + bright * cmix
+            sg = sg * (1.0 - cmix) + bright * cmix
+            sb = sb * (1.0 - cmix) + np.minimum(248.0, bright * 1.01) * cmix
+
+            # Iris
+            ir_m = (d <= eye_r * 0.42) & (elum > 28.0) & (elum < 175.0) & (e_ell < 1.0)
+            ir_w = np.where(ir_m, w_eye * cls._smoothstep(28.0, 52.0, elum) * cls._smoothstep(175.0, 130.0, elum), 0.0)
+            mean_c = (er + eg + eb) / 3.0
+            sat_b = 1.0 + 0.11 * ir_w
+            c_g = 1.0 + 0.07 * ir_w
+            ir_r = 95.0 + (mean_c + (er - mean_c) * sat_b - 95.0) * c_g
+            ir_g = 95.0 + (mean_c + (eg - mean_c) * sat_b - 95.0) * c_g
+            ir_b = 95.0 + (mean_c + (eb - mean_c) * sat_b - 95.0) * c_g
+
+            er = np.where(scl_m, sr, np.where(ir_m, ir_r, er))
+            eg = np.where(scl_m, sg, np.where(ir_m, ir_g, eg))
+            eb = np.where(scl_m, sb, np.where(ir_m, ir_b, eb))
+            img[ey0:ey1, ex0:ex1] = np.clip(np.stack([er, eg, eb], axis=-1), 0.0, 255.0)
+
+        # --- (D) Balanced Natural Portrait Clarity & Luminance Unsharp Mask ---
+        lum_arr = 0.299 * img[:, :, 0] + 0.587 * img[:, :, 1] + 0.114 * img[:, :, 2]
+        clar_k = max(5, int(round(w * 0.010))) * 2 + 1
+        usm_k = max(1, int(round(w * 0.0024))) * 2 + 1
+        lum_clar = cv2.blur(lum_arr, (clar_k, clar_k))
+        lum_usm = cv2.blur(lum_arr, (usm_k, usm_k))
+
+        edge_safe = cls._smoothstep(220.0 / 255.0, 250.0 / 255.0, fg_mask)
+        detail_w = 1.0 - skin_mask
+        clar_delta = np.clip((lum_arr - lum_clar) * (0.065 * detail_w) * edge_safe, -10.0, 10.0)
+
+        fine = lum_arr - lum_usm
+        thresh = 1.8 + skin_mask * 1.4
+        mag = np.maximum(0.0, np.abs(fine) - thresh)
+        amt = (0.30 + 0.44 * detail_w) * (0.30 + 0.70 * edge_safe)
+        usm_delta = np.sign(fine) * np.minimum(20.0, mag * amt)
+
+        d_l = np.where(fg_mask >= 10.0 / 255.0, clar_delta + usm_delta, 0.0)
+        return np.clip(np.rint(img + d_l[..., None]), 0, 255).astype(np.uint8)
+
+    @classmethod
+    def _apply_studio_print_micro_sharpen(cls, rgb: np.ndarray, mask_u8: np.ndarray) -> np.ndarray:
+        f = rgb.astype(np.float32)
+        lum = 0.299 * f[:, :, 0] + 0.587 * f[:, :, 1] + 0.114 * f[:, :, 2]
+        blur = cv2.blur(lum, (3, 3))
+        diff = lum - blur
+        edge_safe = cls._smoothstep(225.0, 250.0, mask_u8.astype(np.float32))
+        is_bright_skin = (
+            (lum > 140.0) & (f[:, :, 0] > f[:, :, 1]) & (f[:, :, 1] > f[:, :, 2]) & ((f[:, :, 0] - f[:, :, 2]) > 12.0)
+        ).astype(np.float32)
+        amt = (0.24 - 0.13 * is_bright_skin) * edge_safe
+        d_l = np.where(np.abs(diff) >= 1.5, np.clip(diff * amt, -14.0, 14.0), 0.0)
+        return np.clip(np.rint(f + d_l[..., None]), 0, 255).astype(np.uint8)
 
     @staticmethod
     def _detect_and_heal_pimples(

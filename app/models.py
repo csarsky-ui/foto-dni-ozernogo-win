@@ -317,6 +317,7 @@ class EditSettings:
     shadow_lift: float = 0.16
 
     # Designer Portrait Retouch
+    studio_retouch_pro: bool = False
     de_shine: float = 0.55
     red_eye_fix: bool = True
     pimple_fix: bool = True
@@ -349,6 +350,7 @@ class EditSettings:
         self.tint_shift = 0.0
         self.contrast = 1.04
         self.shadow_lift = 0.16
+        self.studio_retouch_pro = False
         self.de_shine = 0.55
         self.red_eye_fix = True
         self.pimple_fix = True

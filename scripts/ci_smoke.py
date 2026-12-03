@@ -142,9 +142,12 @@ def main() -> int:
             assert isinstance(win.settings.logo_style, LogoStyle)
             assert "_ugolokR" in win._suggested_base_name()
 
-            # 4) Switch to full closeup portrait preview mode ("Крупно портрет")
+            # 4) Switch to full closeup portrait preview mode ("Крупно портрет") & toggle Studio Retouch Pro!
             m4 = wait_for_render(lambda: win._set_preview_mode("portrait"))
             assert m4 == "portrait", f"Expected portrait mode, got {m4}"
+            m4b = wait_for_render(lambda: win.btn_studio_pro.setChecked(True))
+            assert m4b == "portrait"
+            assert win.settings.studio_retouch_pro is True
 
             # 5) Switch preset to COMBO while in portrait mode, then back to sheet
             m5 = wait_for_render(lambda: win.cmb_preset.setCurrentIndex(len(list(PhotoFormatPreset)) - 1))

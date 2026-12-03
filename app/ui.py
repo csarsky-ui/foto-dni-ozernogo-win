@@ -541,6 +541,29 @@ class MainWindow(QMainWindow):
         # 3. Designer Retouch
         g_ret = QGroupBox("Ретушь портрета (дизайнер)")
         gl = QVBoxLayout(g_ret)
+
+        self.btn_studio_pro = QPushButton("✨ Студийная ретушь (Pro)")
+        self.btn_studio_pro.setCheckable(True)
+        self.btn_studio_pro.setChecked(False)
+        self.btn_studio_pro.setMinimumHeight(32)
+        self.btn_studio_pro.setToolTip(
+            "Чистый студийный свет и скинтон, мягкое осветление под глазами, частотное разложение кожи с живыми порами, выразительность глаз и резкость волос"
+        )
+        self.btn_studio_pro.setStyleSheet(
+            "QPushButton { background-color: #e6e8ec; color: #222; font-weight: bold; border-radius: 6px; padding: 5px 10px; text-align: left; }"
+            "QPushButton:hover { background-color: #dcdfe4; }"
+            "QPushButton:checked { background-color: #2f7d3a; color: white; }"
+            "QPushButton:checked:hover { background-color: #266930; }"
+        )
+        self.btn_studio_pro.toggled.connect(self._on_studio_pro_toggled)
+        gl.addWidget(self.btn_studio_pro)
+
+        self.lbl_studio_pro_hint = QLabel("Чистый свет и тон · подглазья · живые поры · резкость глаз и волос")
+        self.lbl_studio_pro_hint.setWordWrap(True)
+        self.lbl_studio_pro_hint.setStyleSheet("color: #666; font-size: 11px;")
+        self.lbl_studio_pro_hint.setVisible(False)
+        gl.addWidget(self.lbl_studio_pro_hint)
+
         self.chk_redeye = QCheckBox("Убрать красные глаза")
         self.chk_redeye.setChecked(True)
         self.chk_redeye.toggled.connect(self._on_controls_changed)
@@ -744,6 +767,14 @@ class MainWindow(QMainWindow):
         self._updating_ui = False
         self._on_controls_changed()
 
+    def _on_studio_pro_toggled(self, checked: bool) -> None:
+        self.btn_studio_pro.setText("✓ ✨ Студийная ретушь (Pro) — включена" if checked else "✨ Студийная ретушь (Pro)")
+        self.lbl_studio_pro_hint.setVisible(checked)
+        if self._updating_ui:
+            return
+        self.settings.studio_retouch_pro = checked
+        self._schedule_render(immediate=True)
+
     def _on_controls_changed(self) -> None:
         if self._updating_ui:
             return
@@ -752,6 +783,7 @@ class MainWindow(QMainWindow):
         self.settings.white_background = self.chk_white_bg.isChecked()
         self.settings.mask_clean_strength = self.sl_mask.value() / 100.0
 
+        self.settings.studio_retouch_pro = self.btn_studio_pro.isChecked()
         self.settings.red_eye_fix = self.chk_redeye.isChecked()
         self.settings.pimple_fix = self.chk_pimples.isChecked()
         self.settings.de_shine = self.sl_deshine.value() / 100.0
@@ -784,6 +816,7 @@ class MainWindow(QMainWindow):
         self._updating_ui = True
         self.settings.reset_photo_tweaks()
         self.sl_mask.setValue(50)
+        self.btn_studio_pro.setChecked(False)
         self.chk_redeye.setChecked(True)
         self.chk_pimples.setChecked(True)
         self.sl_deshine.setValue(55)
