@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from .engine import LoadedPhoto, PhotoEngine, PortraitPreviewResult, RenderedSheet
+from .neural_studio import has_all_neural_models, missing_neural_models
 from .models import (
     ColorMode,
     CornerStyle,
@@ -83,30 +84,46 @@ def rgb_to_qpixmap(rgb: np.ndarray) -> QPixmap:
 
 
 class _LoaderThread(QThread):
-    """Single persistent background worker thread for RAW decoding + MediaPipe + RMBG-1.4.
-    Keeping AI sessions pinned to ONE persistent OS thread avoids Windows thread-local /
-    XNNPACK / ONNX Runtime threadpool deadlocks when loading multiple photos in a session.
+    """Single persistent background worker thread for RAW decoding + MediaPipe + RMBG-1.4 + Neural Studio Pro.
+    Keeping all ONNX / AI sessions pinned to ONE persistent OS thread avoids Windows thread-local /
+    XNNPACK / ONNX Runtime threadpool deadlocks when loading or retouching multiple photos in a session.
     """
 
     loaded_ok = Signal(int, object)    # load_gen, LoadedPhoto
     failed = Signal(int, str)          # load_gen, error_message
     progress = Signal(int, str)        # load_gen, status_message
+    neural_ok = Signal(int, object)    # neural_gen, LoadedPhoto
+    neural_failed = Signal(int, str)   # neural_gen, error_message
+    neural_progress = Signal(int, str) # neural_gen, status_message
 
     def __init__(self, engine: PhotoEngine, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self.engine = engine
         self._cond = threading.Condition()
-        self._pending: Optional[Tuple[int, Path]] = None
+        self._pending: Optional[Tuple[str, int, object]] = None
         self._stop = False
+        self._cancel_neural = False
 
     def submit(self, gen: int, path: Path) -> None:
         with self._cond:
-            self._pending = (gen, path)
+            self._cancel_neural = True
+            self._pending = ("load", gen, path)
             self._cond.notify()
+
+    def submit_neural(self, gen: int, photo: LoadedPhoto) -> None:
+        with self._cond:
+            self._cancel_neural = False
+            self._pending = ("neural", gen, photo)
+            self._cond.notify()
+
+    def cancel_neural(self) -> None:
+        with self._cond:
+            self._cancel_neural = True
 
     def stop(self) -> None:
         with self._cond:
             self._stop = True
+            self._cancel_neural = True
             self._pending = None
             self._cond.notify()
 
@@ -121,16 +138,30 @@ class _LoaderThread(QThread):
                 self._pending = None
             if item is None:
                 continue
-            gen, path = item
-            try:
-                loaded = self.engine.load_photo(
-                    path,
-                    progress_cb=lambda msg, g=gen: self.progress.emit(g, msg),
-                )
-                self.loaded_ok.emit(gen, loaded)
-            except Exception as exc:
-                _log_runtime_error(f"load_photo({path})", traceback.format_exc())
-                self.failed.emit(gen, str(exc))
+            kind, gen, payload = item
+            if kind == "load":
+                path = payload
+                try:
+                    loaded = self.engine.load_photo(
+                        path,
+                        progress_cb=lambda msg, g=gen: self.progress.emit(g, msg),
+                    )
+                    self.loaded_ok.emit(gen, loaded)
+                except Exception as exc:
+                    _log_runtime_error(f"load_photo({path})", traceback.format_exc())
+                    self.failed.emit(gen, str(exc))
+            elif kind == "neural":
+                photo = payload
+                try:
+                    done_photo = self.engine.prepare_neural_studio(
+                        photo,
+                        progress_cb=lambda msg, g=gen: self.neural_progress.emit(g, msg),
+                        cancel_check=lambda: self._cancel_neural or self._stop,
+                    )
+                    self.neural_ok.emit(gen, done_photo)
+                except Exception as exc:
+                    _log_runtime_error("prepare_neural_studio", traceback.format_exc())
+                    self.neural_failed.emit(gen, str(exc))
 
 
 class _RenderThread(QThread):
@@ -359,6 +390,7 @@ class MainWindow(QMainWindow):
         self.last_saved_psd: Optional[Path] = None
         self.preview_mode = "sheet"
         self._load_gen = 0
+        self._neural_gen = 0
         self._render_gen = 0
         self._updating_ui = False
 
@@ -366,6 +398,9 @@ class MainWindow(QMainWindow):
         self._loader_thread.progress.connect(self._on_load_progress)
         self._loader_thread.loaded_ok.connect(self._on_photo_loaded)
         self._loader_thread.failed.connect(self._on_photo_failed)
+        self._loader_thread.neural_progress.connect(self._on_neural_progress)
+        self._loader_thread.neural_ok.connect(self._on_neural_done)
+        self._loader_thread.neural_failed.connect(self._on_neural_failed)
         self._loader_thread.start()
 
         self._render_thread = _RenderThread(self.engine, parent=self)
@@ -542,12 +577,12 @@ class MainWindow(QMainWindow):
         g_ret = QGroupBox("Ретушь портрета (дизайнер)")
         gl = QVBoxLayout(g_ret)
 
-        self.btn_studio_pro = QPushButton("✨ Студийная ретушь (Pro)")
+        self.btn_studio_pro = QPushButton("✨ Студийная ретушь (ИИ Pro)")
         self.btn_studio_pro.setCheckable(True)
         self.btn_studio_pro.setChecked(False)
-        self.btn_studio_pro.setMinimumHeight(32)
+        self.btn_studio_pro.setMinimumHeight(34)
         self.btn_studio_pro.setToolTip(
-            "Чистый студийный свет и скинтон, мягкое осветление под глазами, частотное разложение кожи с живыми порами, выразительность глаз и резкость волос"
+            "Нейросети BiRefNet-2K + ViTMatte (волосок к волоску) + ABPN (чистка кожи с живыми порами и мягкий студийный свет)"
         )
         self.btn_studio_pro.setStyleSheet(
             "QPushButton { background-color: #e6e8ec; color: #222; font-weight: bold; border-radius: 6px; padding: 5px 10px; text-align: left; }"
@@ -558,7 +593,7 @@ class MainWindow(QMainWindow):
         self.btn_studio_pro.toggled.connect(self._on_studio_pro_toggled)
         gl.addWidget(self.btn_studio_pro)
 
-        self.lbl_studio_pro_hint = QLabel("Чистый свет и тон · подглазья · живые поры · резкость глаз и волос")
+        self.lbl_studio_pro_hint = QLabel("BiRefNet-2K + ViTMatte (волосы) · ABPN ИИ (чистая кожа с порами) · студийный свет")
         self.lbl_studio_pro_hint.setWordWrap(True)
         self.lbl_studio_pro_hint.setStyleSheet("color: #666; font-size: 11px;")
         self.lbl_studio_pro_hint.setVisible(False)
@@ -768,11 +803,86 @@ class MainWindow(QMainWindow):
         self._on_controls_changed()
 
     def _on_studio_pro_toggled(self, checked: bool) -> None:
-        self.btn_studio_pro.setText("✓ ✨ Студийная ретушь (Pro) — включена" if checked else "✨ Студийная ретушь (Pro)")
+        self.btn_studio_pro.setText("✓ ✨ Студийная ретушь (ИИ Pro) — включена" if checked else "✨ Студийная ретушь (ИИ Pro)")
         self.lbl_studio_pro_hint.setVisible(checked)
         if self._updating_ui:
             return
         self.settings.studio_retouch_pro = checked
+        if checked and self.loaded_photo is not None:
+            if self.loaded_photo.neural_studio_rgb is not None and self.loaded_photo.neural_studio_mask is not None:
+                self._schedule_render(immediate=True)
+            else:
+                self._maybe_start_neural_studio(self.loaded_photo)
+        else:
+            self._loader_thread.cancel_neural()
+            self._schedule_render(immediate=True)
+
+    def _maybe_start_neural_studio(self, photo: LoadedPhoto) -> None:
+        if photo.neural_studio_rgb is not None and photo.neural_studio_mask is not None:
+            self._schedule_render(immediate=True)
+            return
+
+        # In headless CI smoke test without models, fall back immediately without blocking modal dialog
+        if (os.environ.get("QT_QPA_PLATFORM") == "offscreen" or os.environ.get("FOTO_SKIP_NEURAL_DOWNLOAD") == "1") and not has_all_neural_models():
+            self._schedule_render(immediate=True)
+            return
+
+        if not has_all_neural_models():
+            miss = missing_neural_models()
+            mb_total = sum(int(m["min_bytes"]) for m in miss) / 1048576.0
+            ans = QMessageBox.question(
+                self,
+                "Загрузка нейросетей (один раз)",
+                f"Для режима «Студийная ретушь (ИИ Pro)» (волосы BiRefNet-2K + ViTMatte и ретушь кожи ABPN) "
+                f"нужно один раз скачать {len(miss)} моделей (~{mb_total:.0f} МБ).\n\n"
+                f"Они сохранятся на диске и дальше будут работать локально без повторной загрузки.\n\n"
+                f"Скачать сейчас?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                self._updating_ui = True
+                self.btn_studio_pro.setChecked(False)
+                self.settings.studio_retouch_pro = False
+                self._updating_ui = False
+                self._schedule_render(immediate=True)
+                return
+
+        self._neural_gen += 1
+        self.canvas.set_loading("Запускаю нейросети студийной ретуши (ИИ Pro)…")
+        self.lbl_status.setText("ИИ Pro: подготовка нейросетей…")
+        self._loader_thread.submit_neural(self._neural_gen, photo)
+
+    def _on_neural_progress(self, gen: int, msg: str) -> None:
+        if gen != self._neural_gen:
+            return
+        self.canvas.set_loading(msg)
+        self.lbl_status.setText(msg)
+
+    def _on_neural_done(self, gen: int, photo: LoadedPhoto) -> None:
+        if gen != self._neural_gen:
+            return
+        if self.loaded_photo is not photo:
+            return
+        self.lbl_status.setText(f"{photo.path.name} · Студийная ретушь (ИИ Pro) готова")
+        self.canvas.set_loading("Обновляю предпросмотр…")
+        self._schedule_render(immediate=True)
+
+    def _on_neural_failed(self, gen: int, err: str) -> None:
+        if gen != self._neural_gen:
+            return
+        self.canvas.set_loading(None)
+        self.lbl_status.setText("Ошибка ИИ-ретуши")
+        self._updating_ui = True
+        self.btn_studio_pro.setChecked(False)
+        self.settings.studio_retouch_pro = False
+        self._updating_ui = False
+        if "отменена" not in err.lower():
+            QMessageBox.warning(
+                self,
+                "Студийная ретушь (ИИ Pro)",
+                f"Не удалось выполнить нейро-обработку:\n{err}\n\nПроверьте интернет при первой загрузке моделей.",
+            )
         self._schedule_render(immediate=True)
 
     def _on_controls_changed(self) -> None:
@@ -870,8 +980,11 @@ class MainWindow(QMainWindow):
         deg = loaded.metrics.eye_roll_rad * 180.0 / 3.14159265
         face_note = f"лицо найдено, выравнивание {deg:+.1f}°" if loaded.metrics.detected_face else "лицо не распознано"
         self.lbl_status.setText(f"{loaded.path.name} · {loaded.metrics.image_width}×{loaded.metrics.image_height} · {face_note}")
-        self.canvas.set_loading("Готовлю предпросмотр…")
-        self._schedule_render(immediate=True)
+        if self.settings.studio_retouch_pro and has_all_neural_models():
+            self._maybe_start_neural_studio(loaded)
+        else:
+            self.canvas.set_loading("Готовлю предпросмотр…")
+            self._schedule_render(immediate=True)
 
     def _on_photo_failed(self, gen: int, err: str) -> None:
         if gen != self._load_gen:

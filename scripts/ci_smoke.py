@@ -59,6 +59,10 @@ def main() -> int:
             import os
             from app.engine import PhotoEngine
             from app.models import EditSettings, PhotoFormatPreset
+            from app.neural_studio import NEURAL_MODELS, NeuralStudioEngine, has_all_neural_models
+
+            assert len(NEURAL_MODELS) == 6, f"Expected 6 neural models, got {len(NEURAL_MODELS)}"
+            _ = has_all_neural_models()
 
             eng = PhotoEngine()
             loaded = eng.load_photo(src)
@@ -67,6 +71,15 @@ def main() -> int:
             eng.export_psd(sheet, st, out_psd)
             eng.export_jpeg(sheet, out_jpg)
             verify_outputs(out_psd, out_jpg)
+
+            # Verify Neural Studio render path cleanly (with cached fg + alpha matte)
+            loaded.neural_studio_rgb = loaded.leveled_rgb.copy()
+            loaded.neural_studio_mask = loaded.raw_mask.copy()
+            st_pro = EditSettings(preset=PhotoFormatPreset.F3X4_6, studio_retouch_pro=True)
+            sheet_pro = eng.render_sheet(loaded, st_pro)
+            assert sheet_pro.composite_rgb.shape == (1772, 1181, 3)
+            loaded.neural_studio_rgb = None
+            loaded.neural_studio_mask = None
 
             # Also verify async PySide6 MainWindow load -> preset switch -> corner/cut/logo switch ->
             # portrait closeup mode -> second photo reload end-to-end!

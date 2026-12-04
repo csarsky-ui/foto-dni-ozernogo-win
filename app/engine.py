@@ -29,6 +29,11 @@ from .models import (
     SheetConstants,
 )
 from .psd_writer import PSDGuide, PSDLayer, write_psd
+from .neural_studio import (
+    NeuralStudioEngine,
+    download_missing_models,
+    has_all_neural_models,
+)
 
 
 RAW_EXTENSIONS = {".cr2", ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2", ".pef", ".srw"}
@@ -64,6 +69,8 @@ class LoadedPhoto:
     auto_temp_delta: float
     auto_tint_delta: float
     is_raw: bool
+    neural_studio_rgb: Optional[np.ndarray] = None   # HxWx3 uint8 (ABPN + studio light + hair decontaminated)
+    neural_studio_mask: Optional[np.ndarray] = None  # HxW float32 [0..1] (BiRefNet-2K + ViTMatte strand matte)
 
 
 @dataclass
@@ -125,11 +132,43 @@ class PhotoEngine:
         self._rmbg_input_name: str = "input"
         self._face_landmarker = None
         self._ai_lock = threading.Lock()
+        self._neural_engine: Optional[NeuralStudioEngine] = None
         try:
             cpu_cnt = os.cpu_count() or 2
             cv2.setNumThreads(max(1, min(4, cpu_cnt // 2 if cpu_cnt >= 4 else 1)))
         except Exception:
             pass
+
+    def prepare_neural_studio(
+        self,
+        photo: LoadedPhoto,
+        progress_cb: Optional[Callable[[str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> LoadedPhoto:
+        """Download ONNX models if missing and run BiRefNet-2K + ViTMatte + Alibaba ABPN on the loaded photo."""
+        if photo.neural_studio_rgb is not None and photo.neural_studio_mask is not None:
+            return photo
+
+        if not has_all_neural_models():
+            download_missing_models(progress_cb=progress_cb, cancel_check=cancel_check)
+
+        with self._ai_lock:
+            if self._neural_engine is None:
+                self._neural_engine = NeuralStudioEngine()
+            m = photo.metrics
+            fg_rgb, alpha_f32 = self._neural_engine.process_portrait(
+                leveled_rgb=photo.leveled_rgb,
+                face_bbox_norm=m.face_bbox_norm,
+                hair_top_y=m.hair_top_y,
+                chin_y=m.chin_y,
+                face_center_x=m.face_center_x,
+                detected_face=m.detected_face,
+                progress_cb=progress_cb,
+            )
+
+        photo.neural_studio_rgb = fg_rgb
+        photo.neural_studio_mask = alpha_f32
+        return photo
 
     def _load_rgba(self, filename: str) -> Optional[np.ndarray]:
         if not self.assets_dir:
@@ -447,8 +486,13 @@ class PhotoEngine:
     def render_tile(self, photo: LoadedPhoto, tile: PlacedTile, settings: EditSettings) -> RenderedTilePack:
         m = photo.metrics
         W, H = m.image_width, m.image_height
-        src_rgb = photo.leveled_rgb
-        src_mask = photo.raw_mask
+        use_neural = (
+            settings.studio_retouch_pro
+            and photo.neural_studio_rgb is not None
+            and photo.neural_studio_mask is not None
+        )
+        src_rgb = photo.neural_studio_rgb if use_neural else photo.leveled_rgb
+        src_mask = photo.neural_studio_mask if use_neural else photo.raw_mask
 
         # Optional manual tilt around eyes center
         if abs(settings.extra_rotation_deg) > 0.05:
@@ -503,74 +547,116 @@ class PhotoEngine:
         crop_rgb = cv2.resize(src_rgb[y0:y1, x0:x1], (work_w, work_h), interpolation=cv2.INTER_LANCZOS4).astype(np.float32) / 255.0
         crop_mask = cv2.resize(src_mask[y0:y1, x0:x1], (work_w, work_h), interpolation=cv2.INTER_LINEAR)
 
-        # Edge-guided 3-channel RGB Guided Filter (He et al. 2013): snaps ears, temples, collar & epaulettes
-        # cleanly onto true RGB edges while preserving natural hair wisps and locking pure white/interior!
         if settings.white_background:
-            clean_mask = self._refine_mask_rgb_guided(crop_rgb, crop_mask, settings.mask_clean_strength)
+            if use_neural:
+                # BiRefNet-2K + ViTMatte already produces true strand-by-strand alpha!
+                # Allow gentle user fine-tuning via mask_clean_strength around neutral 0.50 without clipping wisps.
+                clean_mask = np.clip(crop_mask, 0.0, 1.0)
+                delta_m = (settings.mask_clean_strength - 0.50) * 0.30
+                if abs(delta_m) > 0.01:
+                    gamma = float(np.clip(1.0 + delta_m, 0.72, 1.35))
+                    clean_mask = np.power(clean_mask, gamma)
+            else:
+                clean_mask = self._refine_mask_rgb_guided(crop_rgb, crop_mask, settings.mask_clean_strength)
         else:
             clean_mask = np.ones((work_h, work_w), dtype=np.float32)
 
-        # Global White Balance (Auto WB + user fine-tuning)
-        temp_shift = (photo.auto_temp_delta if settings.auto_wb else 0.0) + settings.temp_shift
-        tint_shift = (photo.auto_tint_delta if settings.auto_wb else 0.0) + settings.tint_shift
-        if abs(temp_shift) > 1.0 or abs(tint_shift) > 0.2:
-            # Smooth photographic WB gains (negative temp -> cooler/less yellow, positive tint -> magenta/less green)
-            t_norm = temp_shift / 3200.0
-            g_norm = tint_shift / 180.0
-            r_gain = 1.0 + t_norm * 0.34 + g_norm * 0.14
-            g_gain = 1.0 - g_norm * 0.18
-            b_gain = 1.0 - t_norm * 0.38 + g_norm * 0.12
-            # Preserve overall luminance
-            l_norm = 0.299 * r_gain + 0.587 * g_gain + 0.114 * b_gain
-            crop_rgb[:, :, 0] *= r_gain / l_norm
-            crop_rgb[:, :, 1] *= g_gain / l_norm
-            crop_rgb[:, :, 2] *= b_gain / l_norm
+        if use_neural:
+            # Neural Studio Pro already applied calm daylight WB, highlight-protected exposure, ABPN retouch & hair matte.
+            # Apply ONLY explicit manual user deltas relative to default slider baselines so default = 100% pure neural result!
+            temp_shift = settings.temp_shift
+            tint_shift = settings.tint_shift
+            if abs(temp_shift) > 1.0 or abs(tint_shift) > 0.2:
+                t_norm = temp_shift / 3200.0
+                g_norm = tint_shift / 180.0
+                r_gain = 1.0 + t_norm * 0.34 + g_norm * 0.14
+                g_gain = 1.0 - g_norm * 0.18
+                b_gain = 1.0 - t_norm * 0.38 + g_norm * 0.12
+                l_norm = 0.299 * r_gain + 0.587 * g_gain + 0.114 * b_gain
+                crop_rgb[:, :, 0] *= r_gain / l_norm
+                crop_rgb[:, :, 1] *= g_gain / l_norm
+                crop_rgb[:, :, 2] *= b_gain / l_norm
 
-        # Exposure (print-ready lift) in linear-ish domain
-        if abs(settings.exposure_ev) > 0.005:
-            ev_mul = 2.0 ** (settings.exposure_ev * 0.85)
-            # Soft highlight rolloff so white skin highlights never clip harshly
-            crop_rgb = np.clip(crop_rgb, 0.0, 1.0)
-            lin = np.power(crop_rgb, 2.2) * ev_mul
-            # Gentle knee above 0.88
-            lin = np.where(lin > 0.88, 0.88 + (lin - 0.88) / (1.0 + (lin - 0.88) * 1.8), lin)
-            crop_rgb = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
+            exp_delta = settings.exposure_ev - 0.28
+            if abs(exp_delta) > 0.01:
+                ev_mul = 2.0 ** (exp_delta * 0.85)
+                crop_rgb = np.clip(crop_rgb, 0.0, 1.0)
+                lin = np.power(crop_rgb, 2.2) * ev_mul
+                lin = np.where(lin > 0.88, 0.88 + (lin - 0.88) / (1.0 + (lin - 0.88) * 1.8), lin)
+                crop_rgb = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
 
-        # Shadow lift & gentle highlight control (keep natural shadow detail in hair & dark clothing!)
-        lum = 0.299 * crop_rgb[:, :, 0] + 0.587 * crop_rgb[:, :, 1] + 0.114 * crop_rgb[:, :, 2]
-        if settings.shadow_lift > 0.005:
-            sh_w = np.power(np.clip(1.0 - lum, 0.0, 1.0), 2.0) * settings.shadow_lift * 0.42
-            crop_rgb = crop_rgb + sh_w[..., None] * (1.0 - crop_rgb)
-        if settings.de_shine > 0.01:
-            hl_compress = np.power(np.clip((lum - 0.72) / 0.28, 0.0, 1.0), 2.0) * settings.de_shine * 0.06
-            crop_rgb = np.clip(crop_rgb - hl_compress[..., None], 0.0, 1.0)
+            contrast_rel = settings.contrast / 1.04
+            if abs(contrast_rel - 1.0) > 0.005:
+                crop_rgb = np.clip((crop_rgb - 0.5) * contrast_rel + 0.5, 0.0, 1.0)
 
-        # Contrast & subtle saturation polish (no black-point fog in Studio Pro)
-        bright_bias = 0.0 if settings.studio_retouch_pro else 0.012
-        crop_rgb = np.clip((crop_rgb - 0.5) * settings.contrast + 0.5 + bright_bias, 0.0, 1.0)
-        work_u8 = np.clip(crop_rgb * 255.0, 0, 255).astype(np.uint8)
+            work_u8 = np.clip(crop_rgb * 255.0, 0, 255).astype(np.uint8)
+            red_eye_px = 0
+            pimples_fixed = 0
+            if m.detected_face and settings.red_eye_fix:
+                work_u8, red_eye_px = self._apply_redeye_only(
+                    rgb=work_u8,
+                    crop_left=crop_left,
+                    crop_top=crop_top,
+                    crop_w=crop_w,
+                    crop_h=crop_h,
+                    metrics=m,
+                )
+        else:
+            # Global White Balance (Auto WB + user fine-tuning)
+            temp_shift = (photo.auto_temp_delta if settings.auto_wb else 0.0) + settings.temp_shift
+            tint_shift = (photo.auto_tint_delta if settings.auto_wb else 0.0) + settings.tint_shift
+            if abs(temp_shift) > 1.0 or abs(tint_shift) > 0.2:
+                t_norm = temp_shift / 3200.0
+                g_norm = tint_shift / 180.0
+                r_gain = 1.0 + t_norm * 0.34 + g_norm * 0.14
+                g_gain = 1.0 - g_norm * 0.18
+                b_gain = 1.0 - t_norm * 0.38 + g_norm * 0.12
+                l_norm = 0.299 * r_gain + 0.587 * g_gain + 0.114 * b_gain
+                crop_rgb[:, :, 0] *= r_gain / l_norm
+                crop_rgb[:, :, 1] *= g_gain / l_norm
+                crop_rgb[:, :, 2] *= b_gain / l_norm
 
-        # Designer Studio Portrait Retouching (Vectorized NumPy — fast & razor-accurate!)
-        red_eye_px = 0
-        pimples_fixed = 0
-        if m.detected_face and (
-            settings.studio_retouch_pro
-            or settings.de_shine > 0.01
-            or settings.red_eye_fix
-            or settings.pimple_fix
-            or settings.skin_tone_polish > 0.01
-            or settings.skin_retouch > 0.01
-        ):
-            work_u8, red_eye_px, pimples_fixed = self._apply_designer_retouch(
-                rgb=work_u8,
-                fg_mask=clean_mask,
-                crop_left=crop_left,
-                crop_top=crop_top,
-                crop_w=crop_w,
-                crop_h=crop_h,
-                metrics=m,
-                settings=settings,
-            )
+            # Exposure (print-ready lift) in linear-ish domain
+            if abs(settings.exposure_ev) > 0.005:
+                ev_mul = 2.0 ** (settings.exposure_ev * 0.85)
+                crop_rgb = np.clip(crop_rgb, 0.0, 1.0)
+                lin = np.power(crop_rgb, 2.2) * ev_mul
+                lin = np.where(lin > 0.88, 0.88 + (lin - 0.88) / (1.0 + (lin - 0.88) * 1.8), lin)
+                crop_rgb = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
+
+            # Shadow lift & gentle highlight control (keep natural shadow detail in hair & dark clothing!)
+            lum = 0.299 * crop_rgb[:, :, 0] + 0.587 * crop_rgb[:, :, 1] + 0.114 * crop_rgb[:, :, 2]
+            if settings.shadow_lift > 0.005:
+                sh_w = np.power(np.clip(1.0 - lum, 0.0, 1.0), 2.0) * settings.shadow_lift * 0.42
+                crop_rgb = crop_rgb + sh_w[..., None] * (1.0 - crop_rgb)
+            if settings.de_shine > 0.01:
+                hl_compress = np.power(np.clip((lum - 0.72) / 0.28, 0.0, 1.0), 2.0) * settings.de_shine * 0.06
+                crop_rgb = np.clip(crop_rgb - hl_compress[..., None], 0.0, 1.0)
+
+            bright_bias = 0.0 if settings.studio_retouch_pro else 0.012
+            crop_rgb = np.clip((crop_rgb - 0.5) * settings.contrast + 0.5 + bright_bias, 0.0, 1.0)
+            work_u8 = np.clip(crop_rgb * 255.0, 0, 255).astype(np.uint8)
+
+            red_eye_px = 0
+            pimples_fixed = 0
+            if m.detected_face and (
+                settings.studio_retouch_pro
+                or settings.de_shine > 0.01
+                or settings.red_eye_fix
+                or settings.pimple_fix
+                or settings.skin_tone_polish > 0.01
+                or settings.skin_retouch > 0.01
+            ):
+                work_u8, red_eye_px, pimples_fixed = self._apply_designer_retouch(
+                    rgb=work_u8,
+                    fg_mask=clean_mask,
+                    crop_left=crop_left,
+                    crop_top=crop_top,
+                    crop_w=crop_w,
+                    crop_h=crop_h,
+                    metrics=m,
+                    settings=settings,
+                )
 
         # Portrait B&W mode
         if settings.color_mode == ColorMode.BW:
@@ -589,7 +675,7 @@ class PhotoEngine:
         else:
             mask_u8 = np.full((tile.height, tile.width), 255, dtype=np.uint8)
 
-        if settings.studio_retouch_pro:
+        if settings.studio_retouch_pro and not use_neural:
             unmasked_rgb = self._apply_studio_print_micro_sharpen(unmasked_rgb, mask_u8)
 
         alpha = mask_u8.astype(np.float32)[..., None] / 255.0
@@ -675,6 +761,49 @@ class PhotoEngine:
         stretched = np.where((band_p < 0.004) & (p < 0.02), 0.0, stretched)
         stretched = np.where((band_p > 0.996) & (p > 0.98), 1.0, stretched)
         return stretched.astype(np.float32)
+
+    def _apply_redeye_only(
+        self,
+        rgb: np.ndarray,
+        crop_left: float,
+        crop_top: float,
+        crop_w: float,
+        crop_h: float,
+        metrics: FaceMetrics,
+    ) -> Tuple[np.ndarray, int]:
+        """Surgical red-eye removal strictly inside exact MediaPipe pupil circles (for Neural Studio Pro)."""
+        out = rgb.copy()
+        work_h, work_w = out.shape[:2]
+        sx = work_w / crop_w
+        sy = work_h / crop_h
+        le_pt = ((metrics.left_eye_center[0] - crop_left) * sx, (metrics.left_eye_center[1] - crop_top) * sy) if metrics.left_eye_center else None
+        re_pt = ((metrics.right_eye_center[0] - crop_left) * sx, (metrics.right_eye_center[1] - crop_top) * sy) if metrics.right_eye_center else None
+        pupil_r = max(4.0, metrics.eye_radius_px * sx * 0.36)
+        red_eye_fixed = 0
+        for eye in [p for p in (le_pt, re_pt) if p is not None]:
+            ex, ey = eye
+            x0 = max(0, int(ex - pupil_r))
+            x1 = min(work_w, int(ex + pupil_r) + 1)
+            y0 = max(0, int(ey - pupil_r))
+            y1 = min(work_h, int(ey + pupil_r) + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            dist = np.hypot(xx - ex, yy - ey)
+            patch = out[y0:y1, x0:x1].astype(np.float32)
+            r, g, b = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+            gb = np.maximum(g, b)
+            is_red = (dist <= pupil_r) & (np.minimum(g, b) < 150.0) & (r > 38.0) & (r > gb * 1.55) & ((r - gb) > 20.0)
+            cnt = int(is_red.sum())
+            if cnt > 0:
+                red_eye_fixed += cnt
+                strength = np.clip((r - gb * 1.32) / 36.0, 0.0, 1.0) * (1.0 - (dist / pupil_r) * 0.15)
+                target_l = (g * 0.50 + b * 0.50) * 0.40
+                patch[:, :, 0] = np.where(is_red, r * (1.0 - strength) + target_l * strength, r)
+                patch[:, :, 1] = np.where(is_red, g * (1.0 - strength * 0.35) + target_l * strength * 0.35, g)
+                patch[:, :, 2] = np.where(is_red, b * (1.0 - strength * 0.35) + target_l * strength * 0.35, b)
+                out[y0:y1, x0:x1] = np.clip(patch, 0, 255).astype(np.uint8)
+        return out, red_eye_fixed
 
     def _apply_designer_retouch(
         self,
