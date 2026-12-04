@@ -805,37 +805,77 @@ class PhotoEngine:
         crop_h: float,
         metrics: FaceMetrics,
     ) -> Tuple[np.ndarray, int]:
-        """Surgical red-eye removal strictly inside exact MediaPipe pupil circles (for Neural Studio Pro)."""
+        """Surgical pupil-snapping red-eye removal strictly inside snapped left/right pupil cores.
+        Neutralizes BOTH bright-red and dark-burgundy flash pupils while keeping catchlights & irises 100% intact."""
         out = rgb.copy()
         work_h, work_w = out.shape[:2]
         sx = work_w / crop_w
         sy = work_h / crop_h
         le_pt = ((metrics.left_eye_center[0] - crop_left) * sx, (metrics.left_eye_center[1] - crop_top) * sy) if metrics.left_eye_center else None
         re_pt = ((metrics.right_eye_center[0] - crop_left) * sx, (metrics.right_eye_center[1] - crop_top) * sy) if metrics.right_eye_center else None
-        pupil_r = max(4.0, metrics.eye_radius_px * sx * 0.36)
+        eye_r = max(8.0, metrics.eye_radius_px * sx)
+        search_r = max(2.0, eye_r * 0.14)
+        pupil_r = max(4.0, eye_r * 0.28)
         red_eye_fixed = 0
+
         for eye in [p for p in (le_pt, re_pt) if p is not None]:
             ex, ey = eye
-            x0 = max(0, int(ex - pupil_r))
-            x1 = min(work_w, int(ex + pupil_r) + 1)
-            y0 = max(0, int(ey - pupil_r))
-            y1 = min(work_h, int(ey + pupil_r) + 1)
+            sx0 = max(2, int(ex - search_r))
+            sx1 = min(work_w - 2, int(ex + search_r) + 1)
+            sy0 = max(2, int(ey - search_r))
+            sy1 = min(work_h - 2, int(ey + search_r) + 1)
+            if sx1 <= sx0 or sy1 <= sy0:
+                continue
+
+            # 1. Micro-snap strictly within ±0.14*eye_r to darkest (G+B)/2 pupil center (never touches eyelashes!)
+            sub = out[max(0, sy0 - 2):min(work_h, sy1 + 2), max(0, sx0 - 2):min(work_w, sx1 + 2)].astype(np.float32)
+            gb_avg = (sub[:, :, 1] + sub[:, :, 2]) * 0.5
+            r_ch = sub[:, :, 0]
+            glint = (sub[:, :, 1] > 145.0) & (sub[:, :, 2] > 145.0)
+            gb_safe = np.where(glint, np.median(gb_avg), gb_avg)
+            r_safe = np.where(glint, np.median(r_ch), r_ch)
+            gb_blur = cv2.boxFilter(gb_safe, -1, (5, 5))
+            r_blur = cv2.boxFilter(r_safe, -1, (5, 5))
+            score_map = gb_blur - np.maximum(0.0, r_blur - gb_blur - 8.0) * 0.80
+
+            oy0 = sy0 - max(0, sy0 - 2)
+            ox0 = sx0 - max(0, sx0 - 2)
+            crop_sc = score_map[oy0:oy0 + (sy1 - sy0), ox0:ox0 + (sx1 - sx0)]
+            yy_s, xx_s = np.mgrid[sy0:sy1, sx0:sx1]
+            in_search = np.hypot(xx_s - ex, yy_s - ey) <= search_r
+            if not in_search.any():
+                continue
+            masked_sc = np.where(in_search, crop_sc, 1e9)
+            by_i, bx_i = np.unravel_index(int(np.argmin(masked_sc)), masked_sc.shape)
+            best_x = float(sx0 + bx_i)
+            best_y = float(sy0 + by_i)
+
+            # 2. Neutralize bright-red AND dark-burgundy flash pixels strictly inside the pupil disk
+            x0 = max(0, int(best_x - pupil_r))
+            x1 = min(work_w, int(best_x + pupil_r) + 1)
+            y0 = max(0, int(best_y - pupil_r))
+            y1 = min(work_h, int(best_y + pupil_r) + 1)
             if x1 <= x0 or y1 <= y0:
                 continue
             yy, xx = np.mgrid[y0:y1, x0:x1]
-            dist = np.hypot(xx - ex, yy - ey)
+            dist = np.hypot(xx - best_x, yy - best_y)
             patch = out[y0:y1, x0:x1].astype(np.float32)
             r, g, b = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
-            gb = np.maximum(g, b)
-            is_red = (dist <= pupil_r) & (np.minimum(g, b) < 150.0) & (r > 38.0) & (r > gb * 1.55) & ((r - gb) > 20.0)
+            gb_m = (g + b) * 0.5
+            gb_min = np.minimum(g, b)
+            is_bright_red = (dist <= pupil_r) & (gb_min < 130.0) & (r > 36.0) & (gb_m < 128.0) & (r > gb_m * 1.35) & ((r - gb_m) > 15.0)
+            is_burgundy = (dist <= pupil_r) & (gb_min < 130.0) & (gb_m < 108.0) & (r > 32.0) & (r > gb_m * 1.15) & ((r - gb_m) > 9.0) & ((r - g) > 8.0)
+            is_red = is_bright_red | is_burgundy
             cnt = int(is_red.sum())
             if cnt > 0:
                 red_eye_fixed += cnt
-                strength = np.clip((r - gb * 1.32) / 36.0, 0.0, 1.0) * (1.0 - (dist / pupil_r) * 0.15)
-                target_l = (g * 0.50 + b * 0.50) * 0.40
+                edge_fade = np.clip((pupil_r - dist) / max(1.5, pupil_r * 0.28), 0.0, 1.0)
+                red_drive = np.clip((r - gb_m * 1.06) / 18.0, 0.65, 1.0)
+                strength = np.clip(red_drive * edge_fade, 0.0, 1.0)
+                target_l = np.minimum(32.0, gb_min * 0.42)
                 patch[:, :, 0] = np.where(is_red, r * (1.0 - strength) + target_l * strength, r)
-                patch[:, :, 1] = np.where(is_red, g * (1.0 - strength * 0.35) + target_l * strength * 0.35, g)
-                patch[:, :, 2] = np.where(is_red, b * (1.0 - strength * 0.35) + target_l * strength * 0.35, b)
+                patch[:, :, 1] = np.where(is_red, g * (1.0 - strength) + target_l * strength, g)
+                patch[:, :, 2] = np.where(is_red, b * (1.0 - strength) + target_l * strength, b)
                 out[y0:y1, x0:x1] = np.clip(patch, 0, 255).astype(np.uint8)
         return out, red_eye_fixed
 
@@ -862,33 +902,17 @@ class PhotoEngine:
         re_pt = map_pt(metrics.right_eye_center) if metrics.right_eye_center else None
         eye_r = metrics.eye_radius_px * sx
 
-        # 1. Surgical Red-Eye Removal strictly inside exact MediaPipe iris/pupil circles (bright & dark-burgundy!)
+        # 1. Surgical Pupil-Snapping Red-Eye Removal strictly inside snapped MediaPipe pupil cores!
         red_eye_fixed = 0
         if settings.red_eye_fix:
-            pupil_r = max(4.0, eye_r * 0.36)
-            for eye in [p for p in (le_pt, re_pt) if p is not None]:
-                ex, ey = eye
-                x0 = max(0, int(ex - pupil_r))
-                x1 = min(work_w, int(ex + pupil_r) + 1)
-                y0 = max(0, int(ey - pupil_r))
-                y1 = min(work_h, int(ey + pupil_r) + 1)
-                if x1 <= x0 or y1 <= y0:
-                    continue
-                yy, xx = np.mgrid[y0:y1, x0:x1]
-                dist = np.hypot(xx - ex, yy - ey)
-                patch = out[y0:y1, x0:x1].astype(np.float32)
-                r, g, b = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
-                gb = np.maximum(g, b)
-                is_red = (dist <= pupil_r) & (np.minimum(g, b) < 150.0) & (r > 38.0) & (r > gb * 1.62) & ((r - gb) > 22.0)
-                cnt = int(is_red.sum())
-                if cnt > 0:
-                    red_eye_fixed += cnt
-                    strength = np.clip((r - gb * 1.35) / 36.0, 0.0, 1.0) * (1.0 - (dist / pupil_r) * 0.15)
-                    target_l = (g * 0.50 + b * 0.50) * 0.40
-                    patch[:, :, 0] = np.where(is_red, r * (1.0 - strength) + target_l * strength, r)
-                    patch[:, :, 1] = np.where(is_red, g * (1.0 - strength * 0.35) + target_l * strength * 0.35, g)
-                    patch[:, :, 2] = np.where(is_red, b * (1.0 - strength * 0.35) + target_l * strength * 0.35, b)
-                    out[y0:y1, x0:x1] = np.clip(patch, 0, 255).astype(np.uint8)
+            out, red_eye_fixed = self._apply_redeye_only(
+                rgb=out,
+                crop_left=crop_left,
+                crop_top=crop_top,
+                crop_w=crop_w,
+                crop_h=crop_h,
+                metrics=metrics,
+            )
 
         # Face geometry in working tile pixels
         face_cx = (metrics.face_center_x - crop_left) * sx
