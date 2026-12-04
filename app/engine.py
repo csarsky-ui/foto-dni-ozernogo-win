@@ -536,11 +536,10 @@ class PhotoEngine:
             lin = np.where(lin > 0.88, 0.88 + (lin - 0.88) / (1.0 + (lin - 0.88) * 1.8), lin)
             crop_rgb = np.power(np.clip(lin, 0.0, 1.0), 1.0 / 2.2)
 
-        # Shadow lift & gentle highlight control (in Studio Pro keep deep clothing blacks rich)
+        # Shadow lift & gentle highlight control (keep natural shadow detail in hair & dark clothing!)
         lum = 0.299 * crop_rgb[:, :, 0] + 0.587 * crop_rgb[:, :, 1] + 0.114 * crop_rgb[:, :, 2]
-        sh_eff = settings.shadow_lift * (0.65 if settings.studio_retouch_pro else 1.0)
-        if sh_eff > 0.005:
-            sh_w = np.power(np.clip(1.0 - lum, 0.0, 1.0), 2.0) * sh_eff * 0.42
+        if settings.shadow_lift > 0.005:
+            sh_w = np.power(np.clip(1.0 - lum, 0.0, 1.0), 2.0) * settings.shadow_lift * 0.42
             crop_rgb = crop_rgb + sh_w[..., None] * (1.0 - crop_rgb)
         if settings.de_shine > 0.01:
             hl_compress = np.power(np.clip((lum - 0.72) / 0.28, 0.0, 1.0), 2.0) * settings.de_shine * 0.06
@@ -892,7 +891,12 @@ class PhotoEngine:
             scale = (target_lum / avg_lum)[..., None]
             avg_vec = np.array([avg_r, avg_g, avg_b], dtype=np.float32)[None, None, :]
             matte = np.clip(avg_vec * scale * w_avg + med_roi * w_med, 0.0, 255.0)
-            roi = roi * (1.0 - shine_blend) + matte * shine_blend
+            if settings.studio_retouch_pro:
+                # Frequency-preserving de-shine: suppress broad specular glare while keeping 100% living forehead/nose pores!
+                pore_detail = np.clip(roi - sm_roi, -18.0, 14.0)
+                roi = np.clip(roi * (1.0 - shine_blend) + (matte + pore_detail) * shine_blend, 0.0, 255.0)
+            else:
+                roi = roi * (1.0 - shine_blend) + matte * shine_blend
 
         # (C) Subtle skin-tone harmonization (color-mode polish, zero blur!)
         if settings.skin_tone_polish > 0.01:
@@ -1001,10 +1005,15 @@ class PhotoEngine:
         lift_norm = lift_needed / 255.0
         skin_cool_amt = min(0.16, max(0.0, post_rg - 45.0) / 88.0)
 
-        # Smooth studio tone curve LUT
+        # Smooth studio tone curve LUT with airy shadow opening & deep-clothing texture preservation
+        hair_shadow_lift_amt = min(1.0, max(0.35, lift_needed / 24.0))
         y_grid = np.arange(256, dtype=np.float32) / 255.0
+        shadow_open = (
+            0.068 * np.power(np.clip(1.0 - y_grid, 0.0, 1.0), 2.3)
+            + 0.036 * cls._smoothstep(0.0, 0.09, y_grid) * (1.0 - cls._smoothstep(0.20, 0.50, y_grid))
+        ) * hair_shadow_lift_amt
         w_mid = cls._smoothstep(0.14, 0.38, y_grid) * (1.0 - cls._smoothstep(0.72, 0.93, y_grid))
-        y_new = y_grid + lift_norm * 1.15 * w_mid
+        y_new = y_grid + shadow_open + lift_norm * 1.15 * w_mid
         over = np.maximum(0.0, y_new - 0.87)
         y_new = np.where(y_new > 0.87, 0.87 + over / (1.0 + over * 2.8), y_new)
         lum_lut = np.clip(y_new, 0.0, 1.0) * 255.0
@@ -1018,19 +1027,56 @@ class PhotoEngine:
         lum_idx = np.clip(np.rint(lum), 0, 255).astype(np.int32)
         target_lum = lum_lut[lum_idx]
         ratio = target_lum / lum
-        r *= ratio
-        g *= ratio
-        b *= ratio
+        d_l = target_lum - lum
+        # Hybrid shadow lift: additive (+dL) in dark shadows (ZERO color-noise amplification on black shirts/hair!),
+        # transitioning smoothly to multiplicative (*ratio) in skin midtones to preserve healthy skin saturation!
+        mul_w = cls._smoothstep(38.0, 130.0, lum)
+        r = (r + d_l) * (1.0 - mul_w) + (r * ratio) * mul_w
+        g = (g + d_l) * (1.0 - mul_w) + (g * ratio) * mul_w
+        b = (b + d_l) * (1.0 - mul_w) + (b * ratio) * mul_w
+
+        # Cool muddy yellow/olive cast inside warm hair shadows (strictly skips cool green/blue uniforms where g >= r!)
+        hair_cool_mix = min(0.50, excess_yellow / 32.0)
+        if hair_cool_mix > 0.02:
+            hair_m = (target_lum > 24.0) & (target_lum < 165.0) & (r > g + 3.0) & ((g - b) > 11.0)
+            w_hair = np.where(
+                hair_m,
+                cls._smoothstep(24.0, 52.0, target_lum) * cls._smoothstep(165.0, 120.0, target_lum),
+                0.0,
+            )
+            b_new = np.minimum(g - 3.0, b + np.maximum(0.0, (g - b) - 11.0) * hair_cool_mix * w_hair)
+            b = np.where(hair_m, b_new, b)
+            l_after = np.maximum(1.0, 0.299 * r + 0.587 * g + 0.114 * b)
+            l_fix = np.where(hair_m, target_lum / l_after, 1.0)
+            r *= l_fix
+            g *= l_fix
+            b *= l_fix
+
+        # Soft orange-cast calming on bright skin + natural lip saturation control
+        lip_dist = ((xx - mouth_cx) / (mouth_rx * 1.08)) ** 2 + ((yy - mouth_cy) / (mouth_ry * 1.15)) ** 2
+        lip_protect = cls._smoothstep(0.55, 1.0, lip_dist)
+        warm_skin = (r > g) & (g > b) & (target_lum > 95.0) & ((r - b) > 16.0)
+        n_lum = 0.299 * r + 0.587 * g + 0.114 * b
 
         if skin_cool_amt > 0.005:
-            lip_dist = ((xx - mouth_cx) / (mouth_rx * 1.08)) ** 2 + ((yy - mouth_cy) / (mouth_ry * 1.15)) ** 2
-            lip_protect = cls._smoothstep(0.55, 1.0, lip_dist)
-            skin_bright = (r > g) & (g > b) & (target_lum > 125.0) & ((r - b) > 16.0)
-            k = np.where(skin_bright, skin_cool_amt * lip_protect * cls._smoothstep(125.0, 185.0, target_lum), 0.0)
-            n_lum = 0.299 * r + 0.587 * g + 0.114 * b
+            k = np.where(
+                warm_skin & (target_lum > 125.0),
+                skin_cool_amt * lip_protect * cls._smoothstep(125.0, 185.0, target_lum),
+                0.0,
+            )
             r = r * (1.0 - k * 0.55) + n_lum * (k * 0.55)
             g = g * (1.0 - k * 0.15) + n_lum * (k * 0.15)
             b = b * (1.0 - k * 0.50) + (n_lum * 0.96) * (k * 0.50)
+
+        lip_w = 1.0 - lip_protect
+        calm = np.where(
+            warm_skin & (lip_w > 0.02) & (ratio > 1.03) & ((r - g) > 32.0),
+            np.minimum(0.18, np.maximum(0.0, ratio - 1.0) * 0.55) * lip_w,
+            0.0,
+        )
+        r = r * (1.0 - calm) + n_lum * calm
+        g = g * (1.0 - calm * 0.5) + n_lum * (calm * 0.5)
+        b = b * (1.0 - calm * 0.5) + n_lum * (calm * 0.5)
 
         # Gentle per-channel highlight shoulder >242
         over_r = np.maximum(0.0, r - 242.0)
@@ -1187,7 +1233,7 @@ class PhotoEngine:
         high = img - low
         h_red = high[:, :, 0] - high[:, :, 1]
         h_lum = 0.299 * high[:, :, 0] + 0.587 * high[:, :, 1] + 0.114 * high[:, :, 2]
-        pore_keep = np.where((h_red > 4.5) & (h_lum < -2.0), 0.45, 0.86)[..., None]
+        pore_keep = np.where((h_red > 4.5) & (h_lum < -2.0), 0.45, 0.94)[..., None]
         fs_out = np.clip(new_low + high * pore_keep, 0.0, 255.0)
         img = np.where((w_fs >= 0.01)[..., None], fs_out, img)
 
@@ -1207,18 +1253,18 @@ class PhotoEngine:
             er, eg, eb = ep[:, :, 0], ep[:, :, 1], ep[:, :, 2]
             elum = 0.299 * er + 0.587 * eg + 0.114 * eb
 
-            # Sclera
-            scl_m = (d > eye_r * 0.34) & (elum > 105.0) & ((er - eb) < 42.0) & (e_ell < 1.0)
-            wh_w = np.where(scl_m, w_eye * cls._smoothstep(105.0, 150.0, elum) * cls._smoothstep(42.0, 18.0, er - eb), 0.0)
-            bright = np.minimum(242.0, elum * (1.0 + 0.08 * wh_w))
+            # Sclera (remove indoor yellow/pink cast thoroughly)
+            scl_m = (d > eye_r * 0.34) & (elum > 100.0) & ((er - eb) < 54.0) & (e_ell < 1.0)
+            wh_w = np.where(scl_m, w_eye * cls._smoothstep(100.0, 142.0, elum) * cls._smoothstep(54.0, 18.0, er - eb), 0.0)
+            bright = np.minimum(244.0, elum * (1.0 + 0.11 * wh_w))
             sc_l = bright / np.maximum(1.0, elum)
             sr = er * sc_l
             sg = eg * sc_l
             sb = eb * sc_l
-            cmix = 0.34 * wh_w
+            cmix = 0.58 * wh_w
             sr = sr * (1.0 - cmix) + bright * cmix
             sg = sg * (1.0 - cmix) + bright * cmix
-            sb = sb * (1.0 - cmix) + np.minimum(248.0, bright * 1.01) * cmix
+            sb = sb * (1.0 - cmix) + np.minimum(250.0, bright * 1.015) * cmix
 
             # Iris
             ir_m = (d <= eye_r * 0.42) & (elum > 28.0) & (elum < 175.0) & (e_ell < 1.0)
@@ -1244,13 +1290,13 @@ class PhotoEngine:
 
         edge_safe = cls._smoothstep(220.0 / 255.0, 250.0 / 255.0, fg_mask)
         detail_w = 1.0 - skin_mask
-        clar_delta = np.clip((lum_arr - lum_clar) * (0.065 * detail_w) * edge_safe, -10.0, 10.0)
+        clar_delta = np.clip((lum_arr - lum_clar) * (0.08 * detail_w) * edge_safe, -10.0, 10.0)
 
         fine = lum_arr - lum_usm
-        thresh = 1.8 + skin_mask * 1.4
+        thresh = 1.4 + skin_mask * 0.7
         mag = np.maximum(0.0, np.abs(fine) - thresh)
-        amt = (0.30 + 0.44 * detail_w) * (0.30 + 0.70 * edge_safe)
-        usm_delta = np.sign(fine) * np.minimum(20.0, mag * amt)
+        amt = (0.46 + 0.40 * detail_w) * (0.30 + 0.70 * edge_safe)
+        usm_delta = np.sign(fine) * np.minimum(22.0, mag * amt)
 
         d_l = np.where(fg_mask >= 10.0 / 255.0, clar_delta + usm_delta, 0.0)
         return np.clip(np.rint(img + d_l[..., None]), 0, 255).astype(np.uint8)
