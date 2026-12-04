@@ -389,7 +389,11 @@ class NeuralStudioEngine:
         # Keep deep core solid (face/neck/eyes/uniform never semi-transparent)
         core = cv2.erode((base_full > 0.95).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23)))
         core_f = cv2.GaussianBlur(core.astype(np.float32), (15, 15), 0)
-        return np.clip(np.maximum(alpha_full, core_f), 0.0, 1.0)
+        alpha = np.clip(np.maximum(alpha_full, core_f), 0.0, 1.0)
+        # Clean out faint ViTMatte background fog (<0.06 -> pure 0.0) while preserving crisp individual wispy hairs!
+        alpha = np.where(alpha < 0.06, 0.0, np.where(alpha < 0.18, (alpha - 0.06) / 0.12 * 0.18, alpha))
+        alpha = np.where(alpha > 0.96, 1.0, alpha)
+        return np.clip(alpha, 0.0, 1.0).astype(np.float32)
 
     def _studio_linear_grade(
         self,
@@ -397,11 +401,12 @@ class NeuralStudioEngine:
         alpha: np.ndarray,
         face_bbox_xyxy: Tuple[float, float, float, float],
     ) -> Tuple[np.ndarray, bool]:
-        """Calm, natural Camera-Raw-style daylight WB + highlight-protected exposure + soft shadow fill."""
+        """Digital DSLR studio grade: clean neutral WB, true deep blacks (zero milky film haze),
+        hue-preserving luminance highlight shoulder, and gentle mid-shadow fill."""
         rgb01 = rgb.astype(np.float32) / 255.0
         lin = _srgb_to_linear(rgb01)
 
-        bg_mask = alpha < 0.03
+        bg_mask = alpha < 0.02
         wb_gains = np.array([1.0, 1.0, 1.0], dtype=np.float32)
         bg_is_already_white = False
         if int(bg_mask.sum()) > 200:
@@ -411,9 +416,9 @@ class NeuralStudioEngine:
             bg_sat = float((bg_lin.max() - bg_lin.min()) / max(float(bg_lin.max()), 1e-4))
             if (not bg_is_already_white) and bg_sat < 0.45 and float(bg_lin.mean()) > 0.12:
                 anchor = float(bg_lin[1])
-                r_g = float(np.clip(anchor / max(float(bg_lin[0]), 1e-3), 0.78, 1.22))
-                b_g = float(np.clip(anchor / max(float(bg_lin[2]), 1e-3), 0.85, 1.55))
-                wb_gains = np.array([r_g * 1.04, 0.985, b_g * 1.09], dtype=np.float32)
+                r_g = 1.0 + 0.88 * (float(np.clip(anchor / max(float(bg_lin[0]), 1e-3), 0.78, 1.20)) - 1.0)
+                b_g = 1.0 + 0.92 * (float(np.clip(anchor / max(float(bg_lin[2]), 1e-3), 0.85, 1.50)) - 1.0)
+                wb_gains = np.array([r_g * 1.015, 0.990, b_g * 1.020], dtype=np.float32)
 
         lin_wb = lin * wb_gains[None, None, :]
 
@@ -436,47 +441,48 @@ class NeuralStudioEngine:
             skin_luma_lin, skin_p90 = 0.42, 0.58
 
         if not bg_is_already_white:
-            target_lin = 0.56
+            target_lin = 0.50
             raw_ratio = target_lin / max(skin_luma_lin, 0.12)
-            max_safe = max(1.0, 0.82 / max(skin_p90, 0.18))
-            exp_gain = float(np.clip(min(raw_ratio, max_safe), 0.94, 2.02))
+            max_safe = max(1.0, 0.74 / max(skin_p90, 0.18))
+            exp_gain = float(np.clip(min(raw_ratio, max_safe), 0.92, 1.68))
         else:
             target_lin = 0.44
             if skin_luma_lin < target_lin:
                 raw_ratio = target_lin / max(skin_luma_lin, 0.14)
-                max_safe = max(1.0, 0.72 / max(skin_p90, 0.20))
-                exp_gain = float(np.clip(min(raw_ratio, max_safe), 1.0, 1.32))
+                max_safe = max(1.0, 0.70 / max(skin_p90, 0.20))
+                exp_gain = float(np.clip(min(raw_ratio, max_safe), 1.0, 1.25))
             else:
                 exp_gain = float(np.clip(0.48 / skin_luma_lin, 0.94, 1.0))
 
         lin_exp = lin_wb * exp_gain
+
+        # Luminance-ratio curve:
+        # 1) ZERO milky black floor — anchor ultra-dark pupils/eyelashes (lum < 0.032) crisp & ink-clean!
+        # 2) Gentle mid-shadow fill ONLY in 0.04..0.36 linear (hair detail & fabric without fading blacks!)
+        # 3) Hue-preserving luminance highlight shoulder above 0.70 (warm porcelain forehead, NEVER chalky!)
         lum = np.clip(0.2126 * lin_exp[..., 0] + 0.7152 * lin_exp[..., 1] + 0.0722 * lin_exp[..., 2], 1e-5, 4.0)
-        fill_amt = 0.34 if not bg_is_already_white else 0.10
-        shadow_w = np.power(np.clip((0.40 - lum) / 0.40, 0.0, 1.0), 1.4)
-        deep_guard = np.clip((lum - 0.004) / 0.035, 0.15, 1.0)
-        lin_fill = lin_exp * (1.0 + fill_amt * shadow_w * deep_guard)[..., None]
-
-        # Filmic highlight shoulder above 0.66 linear -> velvety forehead & protected white shirts
-        lin_soft = np.where(
-            lin_fill > 0.66,
-            0.66 + (1.0 - 0.66) * np.tanh((lin_fill - 0.66) / (1.0 - 0.66) * 0.90),
-            lin_fill,
+        mid_sh_bell = np.clip((lum - 0.012) / 0.045, 0.0, 1.0) * np.power(np.clip((0.36 - lum) / 0.36, 0.0, 1.0), 1.35)
+        toe_crisp = 1.0 - (0.28 if not bg_is_already_white else 0.12) * np.power(np.clip((0.032 - lum) / 0.032, 0.0, 1.0), 1.5)
+        lum_toned = lum * toe_crisp * (1.0 + (0.24 if not bg_is_already_white else 0.08) * mid_sh_bell)
+        lum_final = np.where(
+            lum_toned > 0.70,
+            0.70 + (1.0 - 0.70) * np.tanh((lum_toned - 0.70) / (1.0 - 0.70) * 0.92),
+            lum_toned,
         )
-        if not bg_is_already_white:
-            lin_soft = lin_soft * 0.992 + 0.008 * np.power(1.0 - np.clip(lin_soft / 0.20, 0.0, 1.0), 2.0)
+        lin_graded = np.clip(lin_exp * (lum_final / lum)[..., None], 0.0, 1.0)
 
-        out_rgb = (_linear_to_srgb(lin_soft) * 255.0).round().astype(np.uint8)
+        out_rgb = (_linear_to_srgb(lin_graded) * 255.0).round().astype(np.uint8)
         lab = cv2.cvtColor(out_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
         if int(skin_px.sum()) > 250:
             med_b = float(np.median(lab[skin_px, 2]))
             med_a = float(np.median(lab[skin_px, 1]))
             fg_w = np.clip(alpha, 0.0, 1.0)
-            if med_b > 142.0:
-                shift_b = min(5.5, (med_b - 140.5) * 0.72)
+            if med_b > 142.5:
+                shift_b = min(5.5, (med_b - 140.5) * 0.68)
                 lab[..., 2] = np.clip(lab[..., 2] - shift_b * fg_w, 0, 255)
-            if med_a < 138.0:
-                shift_a = min(2.0, (138.5 - med_a) * 0.5)
-                lab[..., 1] = np.clip(lab[..., 1] + shift_a * fg_w, 0, 255)
+            if med_a > 142.0:
+                shift_a = min(2.5, (med_a - 140.5) * 0.55)
+                lab[..., 1] = np.clip(lab[..., 1] - shift_a * fg_w, 0, 255)
         out_rgb = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
         return out_rgb, bg_is_already_white
 
@@ -613,8 +619,8 @@ class NeuralStudioEngine:
 
         roi_orig = leveled_rgb[r_top:r_bot, r_left:r_right]
 
-        # Cap working ROI long side at 2200px (plenty for 9x12 cm @ 300 DPI while staying fast!)
-        max_side = 2200
+        # Cap working ROI long side at 2600px (preserves native DSLR crispness!)
+        max_side = 2600
         if max(roi_h, roi_w) > max_side:
             scale = float(max_side) / float(max(roi_h, roi_w))
             work_w = max(64, int(round(roi_w * scale)))
@@ -639,42 +645,39 @@ class NeuralStudioEngine:
         # 1. Hair & silhouette alpha matte (BiRefNet-2K + ViTMatte-Small)
         alpha_work = self.compute_hair_alpha(work_rgb, progress_cb=progress_cb)
 
-        # 2. Calm daylight Camera-Raw linear studio grade
+        # 2. Digital DSLR studio linear grade
         if progress_cb:
             progress_cb("ИИ: настраиваю нейтральный студийный свет…")
         graded_work, bg_is_white = self._studio_linear_grade(work_rgb, alpha_work, face_bbox_work)
 
-        # 3. Alibaba ABPN neural blemish removal + neural Dodge & Burn
+        # 3. Alibaba ABPN neural blemish removal + neural Dodge & Burn (keep real pores, avoid bleaching forehead!)
         retouched_work = self._run_abpn_retouch(
             graded_work,
             face_bbox_work,
-            retouch_degree=0.88,
-            whitening_degree=0.18 if not bg_is_white else 0.06,
+            retouch_degree=0.84,
+            whitening_degree=0.12 if not bg_is_white else 0.05,
             progress_cb=progress_cb,
         )
 
-        # 4. Ultra-delicate optical clarity (zero halos)
-        crisp_work = self._subtle_optical_clarity(retouched_work)
-
-        # 5. Fringe color decontamination on wispy hair ONLY (so PSD Layer Mask & white bg have ZERO beige halo!)
+        # 4. Fringe color decontamination on wispy hair ONLY (so PSD Layer Mask & white bg have ZERO beige halo!)
         if not bg_is_white:
-            bg_mask = alpha_work < 0.03
+            bg_mask = alpha_work < 0.02
             bg_col = (
-                np.median(crisp_work[bg_mask].astype(np.float32), axis=0)
+                np.median(retouched_work[bg_mask].astype(np.float32), axis=0)
                 if int(bg_mask.sum()) > 100
                 else np.array([255.0, 255.0, 255.0], dtype=np.float32)
             )
-            img_f = crisp_work.astype(np.float32)
+            img_f = retouched_work.astype(np.float32)
             a3 = alpha_work[..., None]
             unmixed = np.clip(
-                np.where(a3 > 0.08, (img_f - (1.0 - a3) * bg_col) / np.maximum(a3, 0.24), img_f),
+                np.where(a3 > 0.06, (img_f - (1.0 - a3) * bg_col) / np.maximum(a3, 0.22), img_f),
                 0.0,
                 255.0,
             )
-            fringe = np.clip((0.97 - a3) / 0.89, 0.0, 1.0) * np.clip((a3 - 0.03) / 0.12, 0.0, 1.0)
-            fg_work = np.clip(img_f * (1.0 - 0.78 * fringe) + unmixed * (0.78 * fringe), 0.0, 255.0).astype(np.uint8)
+            fringe = np.clip((0.96 - a3) / 0.90, 0.0, 1.0) * np.clip((a3 - 0.04) / 0.14, 0.0, 1.0)
+            fg_work = np.clip(img_f * (1.0 - 0.82 * fringe) + unmixed * (0.82 * fringe), 0.0, 255.0).astype(np.uint8)
         else:
-            fg_work = crisp_work
+            fg_work = retouched_work
 
         # Map ROI results cleanly back into full leveled_rgb canvas coordinates
         if scale < 0.999:

@@ -256,7 +256,7 @@ class PhotoEngine:
                     bright=1.10,
                     output_bps=16,
                     output_color=rawpy.ColorSpace.sRGB,
-                    demosaic_algorithm=rawpy.DemosaicAlgorithm.PPG,
+                    demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
                     fbdd_noise_reduction=rawpy.FBDDNoiseReductionMode.Off,
                     highlight_mode=rawpy.HighlightMode.Blend,
                 )
@@ -266,10 +266,10 @@ class PhotoEngine:
                 sc = 4200.0 / max(rw, rh)
                 rgb16 = cv2.resize(rgb16, (int(round(rw * sc)), int(round(rh * sc))), interpolation=cv2.INTER_AREA)
 
-            # Studio portrait tone curve matching Apple CIRAWFilter baseline (gentle shadow bias + highlight rolloff)
+            # Studio portrait tone curve preserving true deep blacks in pupils/eyelashes (zero milky black lift!)
             img_f = rgb16.astype(np.float32) / 65535.0
             lum_r = 0.299 * img_f[:, :, 0] + 0.587 * img_f[:, :, 1] + 0.114 * img_f[:, :, 2]
-            sh_lift = np.power(np.clip(1.0 - lum_r, 0.0, 1.0), 2.2) * 0.06
+            sh_lift = np.power(np.clip(1.0 - lum_r, 0.0, 1.0), 2.2) * np.clip(lum_r / 0.08, 0.0, 1.0) * 0.05
             img_f = img_f + sh_lift[..., None] * (1.0 - img_f)
             over = np.maximum(0.0, img_f - 0.90)
             img_f = np.where(img_f > 0.90, 0.90 + over / (1.0 + over * 1.5), img_f)
@@ -675,8 +675,11 @@ class PhotoEngine:
         else:
             mask_u8 = np.full((tile.height, tile.width), 255, dtype=np.uint8)
 
-        if settings.studio_retouch_pro and not use_neural:
-            unmasked_rgb = self._apply_studio_print_micro_sharpen(unmasked_rgb, mask_u8)
+        if settings.studio_retouch_pro:
+            if use_neural:
+                unmasked_rgb = self._apply_neural_digital_detail_sharpen(unmasked_rgb, mask_u8)
+            else:
+                unmasked_rgb = self._apply_studio_print_micro_sharpen(unmasked_rgb, mask_u8)
 
         alpha = mask_u8.astype(np.float32)[..., None] / 255.0
         comp_rgb = np.clip(unmasked_rgb.astype(np.float32) * alpha + 255.0 * (1.0 - alpha), 0, 255).astype(np.uint8)
@@ -761,6 +764,37 @@ class PhotoEngine:
         stretched = np.where((band_p < 0.004) & (p < 0.02), 0.0, stretched)
         stretched = np.where((band_p > 0.996) & (p > 0.98), 1.0, stretched)
         return stretched.astype(np.float32)
+
+    @staticmethod
+    def _apply_neural_digital_detail_sharpen(rgb_u8: np.ndarray, mask_u8: np.ndarray) -> np.ndarray:
+        """Photoshop-style Smart Sharpen / High-Pass MASKED OFF SMOOTH SKIN at final output resolution.
+        Restores crisp digital DSLR detail on eyes, eyelashes, eyebrows, hair strands & jewelry while
+        keeping smooth facial skin velvety (zero grit, zero halos)."""
+        h, w = rgb_u8.shape[:2]
+        if w < 64 or h < 64:
+            return rgb_u8
+        lab = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2LAB)
+        L = lab[..., 0].astype(np.float32)
+
+        ycrcb = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2YCrCb)
+        is_skin_col = (
+            (ycrcb[..., 1] >= 131) & (ycrcb[..., 1] <= 178)
+            & (ycrcb[..., 2] >= 75) & (ycrcb[..., 2] <= 136)
+            & (L > 115.0)
+        ).astype(np.float32)
+        gx = cv2.Sobel(L, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(L, cv2.CV_32F, 0, 1, ksize=3)
+        grad_smooth = cv2.GaussianBlur(np.hypot(gx, gy), (0, 0), sigmaX=max(1.1, w / 400.0))
+        detail_weight = np.clip((grad_smooth - 12.0) / 34.0, 0.0, 1.0)
+        smooth_skin = cv2.GaussianBlur(is_skin_col, (0, 0), sigmaX=max(2.0, w / 200.0)) * (1.0 - detail_weight)
+        fg_w = np.clip((mask_u8.astype(np.float32) / 255.0) * 1.4, 0.0, 1.0)
+        sharp_mask = (1.0 - 0.88 * smooth_skin) * fg_w
+
+        scale_r = max(0.68, min(1.12, w / 709.0))
+        fine = np.clip(L - cv2.GaussianBlur(L, (0, 0), sigmaX=0.72 * scale_r), -28.0, 28.0)
+        med = np.clip(L - cv2.GaussianBlur(L, (0, 0), sigmaX=1.45 * scale_r), -18.0, 18.0)
+        lab[..., 0] = np.clip(L + (1.65 * fine + 0.42 * med) * sharp_mask, 0.0, 255.0).round().astype(np.uint8)
+        return cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
 
     def _apply_redeye_only(
         self,
